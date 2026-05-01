@@ -1,0 +1,32 @@
+{
+  "categories": [
+    {
+      "id": "holz",
+      "name": "Holz",
+      "items": [
+        { "id": "wood.jpg", "name": "wood.jpg", "path": "wood.jpg" }
+      ]
+    },
+    {
+      "id": "metal",
+      "name": "Metall",
+      "items": [
+        { "id": "mesh.jpg", "name": "mesh.jpg", "path": "mesh.jpg" }
+      ]
+    },
+    {
+      "id": "keramik",
+      "name": "Keramik",
+      "items": [
+        { "id": "ceramic.jpg", "name": "ceramic.jpg", "path": "ceramic.jpg" }
+      ]
+    },
+    {
+      "id": "akustik",
+      "name": "Akustik",
+      "items": [
+        { "id": "acoustic.jpg", "name": "acoustic.jpg", "path": "acoustic.jpg" }
+      ]
+    }
+  ]
+}

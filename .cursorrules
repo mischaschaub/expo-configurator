@@ -1,0 +1,38 @@
+# Projekt-Briefing: Fabet 3D-Konfigurator
+
+## 1. Projektübersicht
+Wir entwickeln einen webbasierten 3D-Konfigurator für modulare Trägersysteme ("Fabets"). Die Nutzer können im 3D-Raum Träger frei im Raster bauen, ähnlich wie in Minecraft oder CAD-Programmen. Das finale Modell kann in AR (USDZ) exportiert und preislich live kalkuliert werden.
+
+## 2. Tech-Stack
+* **Framework:** React (Expo Configurator Setup)
+* **3D-Engine:** React Three Fiber (R3F) & Three.js
+* **Hilfsbibliotheken:** `@react-three/drei` (für OrbitControls, Environment, etc.)
+
+## 3. Kernarchitektur & Datenmodell
+* **Voxel-basiert:** Jeder gebaute Träger ("Fabet") wird als Objekt im `voxels`-Array (State) gespeichert.
+* **Datenstruktur:** Ein Voxel hat mindestens `{ id, position: [x, y, z], material }`.
+* **Single Source of Truth:** Die Anzahl der gebauten Elemente bestimmt sich **ausschließlich** über `voxels.length`. Es werden keine Meshes in der 3D-Szene gezählt.
+* **Kostenkalkulation:** Jeder Voxel kostet fix 5 CHF (Rechnung: `voxels.length * 5`).
+
+## 4. 3D-Modelle & Raycasting (Die "FabetComponent")
+* **Trennung von Optik und Logik:** Die importierten GLTF-Modelle (`FabetComponent`) bestehen aus dekorativen Meshes und spezifischen Hitboxen.
+* **Raycasting-Regel:** Dekorative Meshes MÜSSEN für die Maus unsichtbar sein (`raycast={() => null}`). Klicks dürfen nur von spezifischen Glas-Hitboxen oder der umschließenden `<group>` abgefangen werden.
+* **Normalen-Berechnung:** Bei Klicks auf Fabets muss die Flächen-Normale zwingend in Weltkoordinaten umgerechnet werden (`transformDirection(matrixWorld)`), oder die geklickte Seite wird mathematisch über die Vektordifferenz zwischen Voxel-Zentrum und Einschlagsort berechnet.
+
+## 5. Steuerung & User Experience
+* **Kamera vs. Bauen:** Das Bau-Tool und die Kamera sind streng getrennt.
+    * **Linksklick:** Exklusiv für das Bau-Tool reserviert (Raycasting, Extrusion).
+    * **Rechtsklick:** Szene drehen (`OrbitControls` ROTATE).
+    * **Mittlere Maustaste:** Szene verschieben (`OrbitControls` PAN).
+* **Extrusion (Zwei Zustände):**
+    * *Hover:* Eine Vorschau (gelbe Lokomotive) snappt an den Boden oder an die Außenflächen bestehender Fabets.
+    * *Drag:* Wird mit gedrückter Maustaste gezogen, wächst der Träger im Raster (`GRID = 0.075`). Die Richtung (X, Y, Z) wird aus der anfänglich geklickten Fläche abgeleitet.
+
+## 6. Features & Export
+* **AR-Export:** Die App unterstützt den Export als `.usdz`-Datei für iOS AR-Quicklook. Dafür werden alle gebauten Voxel-Gruppen in einer übergeordneten `<group ref={exportGroupRef}>` gekapselt und per `USDZExporter` verarbeitet. Raster, Vorschau-Würfel und Helpers dürfen **nicht** exportiert werden.
+* **Beleuchtung:** Die Szene nutzt realistische HDRI-Beleuchtung (`<Environment />` aus drei), die vom User über das Menü gewechselt werden kann.
+
+## 7. Eiserne Entwicklungs-Regeln für die KI (Cursor)
+1.  **Keine Geister-Hitboxen:** Wenn Raycasting kaputt ist, nutze keine unsichtbaren Three.js Hitboxen (`visible={false}`), da diese vom Raycaster ignoriert werden. Nutze transparente Materialien oder delegiere Events an die Gruppe (`event.eventObject`).
+2.  **Performance:** Nutze `useMemo` für komplexe Geometrien oder Berechnungen innerhalb der Map-Schleifen.
+3.  **Event Bubbling:** Achte streng auf `event.stopPropagation()` bei 3D-Klicks, damit Events nicht durch die Träger hindurch auf den Boden fallen.

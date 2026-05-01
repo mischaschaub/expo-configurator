@@ -1,0 +1,123 @@
+{
+  "version": "2.4",
+  "catalog": {
+    "structure": [],
+    "panelForms": [
+      {
+        "id": "panel_flat",
+        "name": "Flat Panel",
+        "category": "panelForm",
+        "shape": "flat",
+        "glb": "/onevoxel.glb",
+        "price": 0,
+        "description": "Standardfläche ohne Polster",
+        "tags": ["panel", "shape"]
+      },
+      {
+        "id": "panel_pillow",
+        "name": "Pillow Soft",
+        "category": "panelForm",
+        "shape": "pillow",
+        "glb": "/kissen.glb",
+        "price": 8.0,
+        "description": "Weiches Kissen-Panel",
+        "tags": ["panel", "shape", "soft"]
+      }
+    ],
+    "materials": [
+      {
+        "id": "oak_veneer",
+        "name": "Oak Veneer",
+        "type": "standard",
+        "category": "Holz & Natur",
+        "color": "#8b5a2b",
+        "texture": "wood.jpg",
+        "roughness": 0.8,
+        "metalness": 0.0,
+        "thumb": "wood.jpg",
+        "price": 18.0,
+        "unit": "m2",
+        "tags": ["wood", "natural"]
+      },
+      {
+        "id": "mesh_metal",
+        "name": "Metal Mesh",
+        "type": "standard",
+        "category": "Metall & Industrial",
+        "color": "#666666",
+        "texture": "mesh.jpg",
+        "roughness": 0.4,
+        "metalness": 0.8,
+        "transparent": true,
+        "opacity": 0.6,
+        "thumb": "mesh.jpg",
+        "price": 12.0,
+        "unit": "m2",
+        "tags": ["mesh", "industrial"]
+      },
+      {
+        "id": "ceramic_matte",
+        "name": "Ceramic Matte",
+        "type": "standard",
+        "category": "Mineralisch",
+        "color": "#f5fff3",
+        "texture": "ceramic.jpg",
+        "roughness": 0.1,
+        "metalness": 0.1,
+        "thumb": "ceramic.jpg",
+        "price": 14.0,
+        "unit": "m2",
+        "tags": ["ceramic", "matte"]
+      },
+      {
+        "id": "acoustic_felt",
+        "name": "Acoustic Felt",
+        "type": "standard",
+        "category": "Stoff & Akustik",
+        "color": "#131313",
+        "texture": "acoustic.jpg",
+        "roughness": 0.9,
+        "thumb": "acoustic.jpg",
+        "price": 16.0,
+        "unit": "m2",
+        "tags": ["acoustic", "soft"]
+      },
+      {
+        "id": "smart_led",
+        "name": "Smart LED",
+        "type": "standard",
+        "category": "Licht & Effekt",
+        "color": "#00eeff",
+        "emissive": "#00eeff",
+        "emissiveIntensity": 1,
+        "thumb": "led.jpg",
+        "price": 22.0,
+        "unit": "m2",
+        "tags": ["led", "light"]
+      },
+      {
+        "id": "screen_1",
+        "name": "Test Screen",
+        "type": "video",
+        "category": "Video Textures",
+        "src": "/screen.mp4",
+        "thumb": "led.jpg",
+        "price": 150.0,
+        "unit": "Stk",
+        "tags": ["video", "screen"]
+      }
+    ],
+    "props": [
+      {
+        "id": "mannikin",
+        "name": "Mannikin",
+        "category": "prop",
+        "type": "furniture",
+        "glb": "/models/mannikin.glb",
+        "price": 25.0,
+        "dimensions": { "x": 0.2, "y": 1.8, "z": 0.2 },
+        "tags": ["figure", "prop"]
+      }
+    ]
+  }
+}
