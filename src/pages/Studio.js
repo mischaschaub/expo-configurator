@@ -1,20 +1,117 @@
 ﻿import React, { useState, useMemo, Suspense, useEffect, useRef, useCallback } from 'react';
-import { Canvas, useThree } from '@react-three/fiber';
-import { OrbitControls, ContactShadows, Html, useGLTF, useTexture, useVideoTexture, PerspectiveCamera, OrthographicCamera, Environment, Grid, TransformControls } from '@react-three/drei';
+import { Canvas, useThree, useFrame } from '@react-three/fiber';
+import { OrbitControls, ContactShadows, Billboard, Text, useGLTF, useTexture, useVideoTexture, PerspectiveCamera, OrthographicCamera, Environment, Grid, Line, TransformControls, Edges } from '@react-three/drei';
 import * as THREE from 'three';
 import { USDZExporter } from 'three/examples/jsm/exporters/USDZExporter';
-import { Folder, Palette, ScanSearch, Armchair, Package, UserRound, Lamp, Box, CircleDot, Anchor, WandSparkles, Scissors, FileDown, RotateCcw, RotateCw } from 'lucide-react';
+import { Folder, Palette, Armchair, Package, UserRound, Lamp, Anchor, WandSparkles, Scissors, FileDown, Link2, Layers, X } from 'lucide-react';
 import { jsPDF } from "jspdf";
 
+import { detectIphoneStudio } from '../utils/detectIphoneStudio';
 import Mannikin from '../components/props/Mannikin';
 import StudioLight from '../components/props/StudioLight';
 import PackagedPallet from '../components/props/PackagedPallet';
 import PartLibrary from '../components/PartLibrary';
+import FabetsMenuEntityEditor from '../components/FabetsMenuEntityEditor';
+import { NavCubeGizmoHost } from '../components/NavCubeGizmo';
+import FabetsAdminSweeper from '../components/FabetsAdminSweeper';
 import LibraryPart from '../components/LibraryPart';
+import { studioUi } from '../studio/studioUiClasses';
+import { useFabetsTheme } from '../theme/FabetsThemeProvider';
 
 const CAD_SCALE = 1; 
 const VOXEL_SIZE = 0.075;     
 const GRID = 0.075;
+/** Halblänge der X/Z-Hilfslinien auf dem Bodenraster (in m, an Infinite-Grid Fade angelehnt) */
+const GROUND_AXIS_HALF_EXTENT = 50;
+/** Nominal 1″ Rohr (Außendurchmesser): 25,4 mm → Außenradius in Metern */
+const PIPE_ONE_INCH_RADIUS_M = 0.0127;
+/** Wanddicke fürs FEM-Hohlprofil (Stützrohr zwischen zwei Anschlusspunkten) */
+const PIPE_WALL_THICKNESS_M = 0.002;
+/** Voxel nahe der Rohrachse: Faktor auf die Biege-Kennzahl (Stütz-/Versteifungsidee, heuristisch). */
+const PIPE_FEM_SUPPORT_BEND_FACTOR = 0.48;
+const VOXEL_FACE_NORMALS = [
+  [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+];
+const posKey4 = (position) => position.map((n) => Number(Number(n).toFixed(4))).join(',');
+
+const VIEW_CUBE_ISO = { yaw: -34, pitch: 22 };
+const VIEW_CUBE_DRAG_THRESHOLD_PX = 8;
+
+/** Raycaster folgt der aktiven R3F-Kamera (z. B. nach Perspektive/Orthogonaler Umschaltung). */
+function ActiveCameraSync({ targetRef }) {
+  useFrame((state) => {
+    targetRef.current = state.camera;
+  });
+  return null;
+}
+const mirrorWorldPositionXZ = (position, mirrorX, mirrorZ) => {
+  const [x, y, z] = position;
+  return [mirrorX ? -x : x, y, mirrorZ ? -z : z];
+};
+const mirroredFaceIndexXZ = (faceIndex, mirrorX, mirrorZ) => {
+  let [nx, ny, nz] = VOXEL_FACE_NORMALS[faceIndex] || [1, 0, 0];
+  if (mirrorX) nx = -nx;
+  if (mirrorZ) nz = -nz;
+  let best = 0;
+  let bestD = Infinity;
+  for (let i = 0; i < 6; i++) {
+    const [fx, fy, fz] = VOXEL_FACE_NORMALS[i];
+    const d = Math.abs(fx - nx) + Math.abs(fy - ny) + Math.abs(fz - nz);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
+};
+/** YZ- und XZ-Spiegelebenen durch den Ursprung: alle Kombinationen (Dihedralgruppe). */
+const expandSymmetricWorldPositions = (position, mirrorXActive, mirrorZActive) => {
+  const transforms = [[false, false]];
+  if (mirrorXActive) transforms.push([true, false]);
+  if (mirrorZActive) transforms.push([false, true]);
+  if (mirrorXActive && mirrorZActive) transforms.push([true, true]);
+  const seen = new Set();
+  const out = [];
+  for (const [mx, mz] of transforms) {
+    const p = mirrorWorldPositionXZ(position, mx, mz);
+    const k = posKey4(p);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(p);
+  }
+  return out;
+};
+const mirrorPaintTransformPairs = (mirrorXActive, mirrorZActive) => {
+  const pairs = [];
+  if (mirrorXActive) pairs.push([true, false]);
+  if (mirrorZActive) pairs.push([false, true]);
+  if (mirrorXActive && mirrorZActive) pairs.push([true, true]);
+  return pairs;
+};
+/** Spiegelt die Orientierung am YZ- und/oder XZ-Ebenen-Spiegel (Diagonalmatrix ±1), passend zu mirrorWorldPositionXZ. */
+const mirrorQuaternionXZ = (qArr, mirrorX, mirrorZ) => {
+  if (!mirrorX && !mirrorZ) {
+    return [qArr[0], qArr[1], qArr[2], qArr[3]].map((n) => Number(Number(n).toFixed(6)));
+  }
+  const sx = mirrorX ? -1 : 1;
+  const sy = 1;
+  const sz = mirrorZ ? -1 : 1;
+  const q = new THREE.Quaternion(qArr[0], qArr[1], qArr[2], qArr[3]);
+  const m = new THREE.Matrix4().makeRotationFromQuaternion(q);
+  const e = m.elements;
+  const out = new THREE.Matrix4();
+  const o = out.elements;
+  for (let col = 0; col < 3; col++) {
+    const sj = col === 0 ? sx : col === 1 ? sy : sz;
+    for (let row = 0; row < 3; row++) {
+      const si = row === 0 ? sx : row === 1 ? sy : sz;
+      o[row + col * 4] = si * e[row + col * 4] * sj;
+    }
+  }
+  o[3] = 0; o[7] = 0; o[11] = 0; o[15] = 1;
+  const nq = new THREE.Quaternion().setFromRotationMatrix(out);
+  return [nq.x, nq.y, nq.z, nq.w].map((n) => Number(Number(n).toFixed(6)));
+};
 const snapToGrid = (val) => Math.round(val / GRID) * GRID;
 const MODULE_PRICES_BY_SCALE = { 1: 5, 2: 10, 4: 20 };
 const CHROME_COLOR = '#cccccc';
@@ -30,6 +127,78 @@ const resolveTextureSrc = (path) => {
   return process.env.PUBLIC_URL + '/textures/' + value;
 };
 
+/** Menükachel „Basis-Träger (Voxel)“ – statisches Bild unter public/textures/ */
+const VOXEL_BUILD_MENU_THUMB = 'voxel-build-menu.png';
+
+/** Kurzinfos für Szene-Overlay (nur bei Klick auf „i“ an den Props-Kacheln). */
+const PROPS_SCENE_INFO = {
+  voxelBuild: {
+    title: '75mm Voxel-Rahmen',
+    body: 'Neue Zellen im 75mm-Raster: Auf eine Voxelfläche klicken, dann ziehen, um einen Zug entlang der Flächennormale zu ziehen. Mit aktiven Spiegelebenen (unten im Props-Tab) werden neue Zellen symmetrisch gespiegelt. Innenliegende Geometrie: 3D-Bauteile oder eigenes GLB per Voxel-Snap platzieren.',
+  },
+  pipeRun: {
+    title: 'Rohr 1″ (Bibliothek)',
+    body: 'Zwei bereits platzierte Teile aus „3D-Bauteile“ oder „Lokale Props“ nacheinander antippen (orange Hervorhebung), dann „Verbinden“. Nicht für rein platzierte Symbol-Props ohne Bibliotheks-Herkunft gedacht.',
+  },
+  mannikin: {
+    title: '1,80m Mannikin',
+    body: 'Referenzfigur in Lebensgröße. Auf den Boden in der Szene klicken zum Setzen; mit Spiegelebenen entstehen ggf. symmetrische Kopien.',
+  },
+  tripod: {
+    title: 'Studio Spot',
+    body: 'Zusätzliche Lichtquelle. Auf den Boden klicken zum Platzieren; Lage in der Szene nachträglich anpassen oder das Prop löschen.',
+  },
+  weight: {
+    title: 'Prüfgewicht (Statik)',
+    body: 'Testmasse für die statische Ansicht. Schaltet den Statik-Modus ein; das Gewicht am gesetzten Prüfgewicht per Schieberegler anpassbar.',
+  },
+  pallet: {
+    title: 'Euro-Palette',
+    body: 'Packaging-Referenz zur Logistik-Ansicht; nutzt Schätzungen zu Gewicht und Volumen aus der aktuellen Szene. Auf den Boden klicken zum Platzieren.',
+  },
+  aiBrace: {
+    title: 'KI-Verstärkung',
+    body: 'Experimentell: schlägt Diagonal-Streben vor. Ergebnis fachlich prüfen – kein Ersatz für Statik oder Normen.',
+  },
+  aiOpt: {
+    title: 'KI-Materialoptimierung',
+    body: 'Entfernt heuristisch redundante Voxel. Bitte Ergebnis prüfen; nicht ohne ingenieurtechnische Bewertung einsetzen.',
+  },
+};
+
+/** Menükachel „Voxel-Rahmen“: Titel, Infotext, Vorschaubild (Pfad wie bei /textures/ oder https…). */
+const DEFAULT_VOXEL_BUILD_MENU = {
+  title: PROPS_SCENE_INFO.voxelBuild.title,
+  body: PROPS_SCENE_INFO.voxelBuild.body,
+  thumb: VOXEL_BUILD_MENU_THUMB,
+};
+const VOXEL_BUILD_MENU_STORAGE_KEY = 'fabets_voxel_build_menu_v1';
+/** Admin: linker Bereich mit Überschriften & Erläuterungstexten (Einsteiger) vs. kompakt. */
+const LEFT_PANEL_SHOW_TUTORIAL_STORAGE_KEY = 'fabets_left_panel_show_tutorial_v1';
+
+function LeftPanelBeginnerChrome({ show, children }) {
+  return show ? children : null;
+}
+
+function PropInfoBadge({ onOpen, compact = false }) {
+  const dim = compact ? 'h-4 w-4 min-h-[1rem] min-w-[1rem] text-[8px]' : 'h-5 w-5 min-h-[1.25rem] min-w-[1.25rem] text-[10px]';
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpen?.();
+      }}
+      className={`absolute top-1 right-1 z-10 flex ${dim} items-center justify-center rounded-full border border-slate-500/85 bg-white font-serif font-bold leading-none text-slate-800 shadow-sm hover:border-sky-500 hover:bg-sky-50 hover:text-sky-900`}
+      title="Info"
+      aria-label="Information in der Szene anzeigen"
+    >
+      i
+    </button>
+  );
+}
+
 const formatPropInfoText = (meta = {}) => {
   const description = String(meta.description || '').trim();
   const source = String(meta.source || '').trim();
@@ -44,13 +213,499 @@ const formatPropInfoText = (meta = {}) => {
   return lines.join('\n');
 };
 
-const TABS = { PROJECTS: 'projects', MATERIALS: 'materials', PROPS: 'props' };
+const FABETS_CUSTOM_PARTS_DB = 'fabets-studio-v1';
+const FABETS_CUSTOM_PARTS_STORE = 'customLibraryParts';
+const SUBGROUP_CATEGORIES_STORE = 'subgroupCategories';
+const SUBGROUP_MODULES_STORE = 'subgroupModules';
+const FABETS_STUDIO_DB_VERSION = 2;
+
+function idbGetAllFromStore(db, storeName) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbReplaceStoreContents(db, storeName, rows) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    store.clear();
+    for (const row of rows) store.put(row);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+/** Neue UUIDs + gemalte Flächen/Keys für Einfügen in die Szene */
+function remapSubgroupSnapshot(snapshot) {
+  const idMap = new Map();
+  const newVoxels = (snapshot.voxels || []).map((v) => {
+    const nid = THREE.MathUtils.generateUUID();
+    idMap.set(v.id, nid);
+    return { ...v, id: nid };
+  });
+  const newFaces = {};
+  for (const [k, val] of Object.entries(snapshot.paintedFaces || {})) {
+    let newKey = k;
+    for (const [oid, nid] of idMap) {
+      if (k.startsWith(`${oid}-`)) {
+        newKey = `${nid}-${k.slice(oid.length + 1)}`;
+        break;
+      }
+    }
+    newFaces[newKey] = val;
+  }
+  return { voxels: newVoxels, paintedFaces: newFaces };
+}
+
+/** Rand zur automatischen Erfassung von Gewichten/GLBs/Rohren um die Voxelauswahl */
+const BAUGRUPPE_SCENE_MARGIN = Math.max(VOXEL_SIZE * 12, 0.5);
+
+function axisBoundsFromVoxels(voxelRows, voxelIdSet) {
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const v of voxelRows) {
+    if (!voxelIdSet.has(v.id)) continue;
+    const p = v.position;
+    if (!Array.isArray(p) || p.length < 3) continue;
+    const s = v.scale || 1;
+    const h = (VOXEL_SIZE * s) / 2;
+    minX = Math.min(minX, p[0] - h); maxX = Math.max(maxX, p[0] + h);
+    minY = Math.min(minY, p[1] - h); maxY = Math.max(maxY, p[1] + h);
+    minZ = Math.min(minZ, p[2] - h); maxZ = Math.max(maxZ, p[2] + h);
+  }
+  if (!Number.isFinite(minX)) return null;
+  return { minX, minY, minZ, maxX, maxY, maxZ };
+}
+
+function expandAxisBounds(b, margin) {
+  return {
+    minX: b.minX - margin, minY: b.minY - margin, minZ: b.minZ - margin,
+    maxX: b.maxX + margin, maxY: b.maxY + margin, maxZ: b.maxZ + margin,
+  };
+}
+
+function pointInAxisBounds(p, b) {
+  if (!b || !Array.isArray(p) || p.length < 3) return false;
+  return p[0] >= b.minX && p[0] <= b.maxX && p[1] >= b.minY && p[1] <= b.maxY && p[2] >= b.minZ && p[2] <= b.maxZ;
+}
+
+/** Modelle in/nah der Box; Scharniere: fehlende Master nachziehen */
+function collectSceneModelsForBaugruppe(allModels, bounds) {
+  const included = new Set();
+  for (const m of allModels) {
+    if (!m?.position || m.position.length < 3) continue;
+    if (pointInAxisBounds(m.position, bounds)) included.add(m.id);
+  }
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const m of allModels) {
+      if (!included.has(m.id)) continue;
+      const mid = m.hingeLink?.masterId;
+      if (mid == null || included.has(mid)) continue;
+      const master = allModels.find((x) => x.id === mid);
+      if (master) {
+        included.add(mid);
+        grew = true;
+      }
+    }
+  }
+  return allModels.filter((m) => included.has(m.id)).map((m) => JSON.parse(JSON.stringify(m)));
+}
+
+function collectScenePropsForBaugruppe(allProps, bounds) {
+  const excludesStudioRefs = new Set(['mannikin', 'tripod', 'pallet']);
+  return allProps
+    .filter(
+      (p) =>
+        !excludesStudioRefs.has(p?.type) &&
+        p?.position &&
+        p.position.length >= 3 &&
+        pointInAxisBounds(p.position, bounds)
+    )
+    .map((p) => JSON.parse(JSON.stringify(p)));
+}
+
+function collectPipeRunsForBaugruppe(allRuns, bounds) {
+  return allRuns
+    .filter((r) => Array.isArray(r.a) && r.a.length >= 3 && Array.isArray(r.b) && r.b.length >= 3
+      && pointInAxisBounds(r.a, bounds) && pointInAxisBounds(r.b, bounds))
+    .map((r) => JSON.parse(JSON.stringify(r)));
+}
+
+/** Voxel-Gesichtsfelder + 3D-Modelle + Szene-Props + Rohre mit neuen IDs */
+function remapBaugruppeForInsert(snapshot) {
+  const vox = remapSubgroupSnapshot(snapshot);
+  const modelIdMap = new Map();
+  for (const m of snapshot.sceneModels || []) {
+    modelIdMap.set(m.id, THREE.MathUtils.generateUUID());
+  }
+  const newModels = (snapshot.sceneModels || []).map((m) => {
+    const nid = modelIdMap.get(m.id);
+    const copy = JSON.parse(JSON.stringify(m));
+    copy.id = nid;
+    const hl = copy.hingeLink;
+    if (hl && hl.masterId != null) {
+      const nm = modelIdMap.get(hl.masterId);
+      if (nm) copy.hingeLink = { ...hl, masterId: nm };
+      else delete copy.hingeLink;
+    }
+    return copy;
+  });
+  const propIdMap = new Map();
+  for (const p of snapshot.sceneProps || []) {
+    propIdMap.set(p.id, THREE.MathUtils.generateUUID());
+  }
+  const newProps = (snapshot.sceneProps || []).map((p) => {
+    const copy = JSON.parse(JSON.stringify(p));
+    copy.id = propIdMap.get(p.id);
+    return copy;
+  });
+  const newPipes = (snapshot.pipeRuns || []).map((r) => {
+    const copy = JSON.parse(JSON.stringify(r));
+    copy.id = THREE.MathUtils.generateUUID();
+    return copy;
+  });
+  return {
+    voxels: vox.voxels,
+    paintedFaces: vox.paintedFaces,
+    sceneModels: newModels,
+    sceneProps: newProps,
+    pipeRuns: newPipes,
+  };
+}
+
+function openFabetsStudioIdb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(FABETS_CUSTOM_PARTS_DB, FABETS_STUDIO_DB_VERSION);
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => resolve(req.result);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(FABETS_CUSTOM_PARTS_STORE)) {
+        db.createObjectStore(FABETS_CUSTOM_PARTS_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(SUBGROUP_CATEGORIES_STORE)) {
+        db.createObjectStore(SUBGROUP_CATEGORIES_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(SUBGROUP_MODULES_STORE)) {
+        db.createObjectStore(SUBGROUP_MODULES_STORE, { keyPath: 'id' });
+      }
+    };
+  });
+}
+
+async function persistCustomLibraryPartsToIdb(parts) {
+  const serialized = [];
+  for (const p of parts) {
+    if (!p?.local || !(p.glbFile instanceof File)) continue;
+    const glbBuffer = await p.glbFile.arrayBuffer();
+    serialized.push({
+      id: p.id,
+      name: p.name || 'Prop',
+      fileName: p.glbFile.name || 'model.glb',
+      mimeType: p.glbFile.type || 'model/gltf-binary',
+      glbBuffer,
+      thumbnail: typeof p.thumbnail === 'string' ? p.thumbnail : '',
+      infoText: p.infoText || '',
+      infoMeta: p.infoMeta && typeof p.infoMeta === 'object' ? p.infoMeta : {},
+      sourceMenuId: p.sourceMenuId != null ? String(p.sourceMenuId) : String(p.id),
+    });
+  }
+  const db = await openFabetsStudioIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FABETS_CUSTOM_PARTS_STORE, 'readwrite');
+    const store = tx.objectStore(FABETS_CUSTOM_PARTS_STORE);
+    store.clear();
+    for (const row of serialized) store.put(row);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function loadCustomLibraryPartsFromIdb() {
+  const db = await openFabetsStudioIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FABETS_CUSTOM_PARTS_STORE, 'readonly');
+    const req = tx.objectStore(FABETS_CUSTOM_PARTS_STORE).getAll();
+    req.onsuccess = () => {
+      const rows = req.result || [];
+      resolve(
+        rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          thumbnail: r.thumbnail || '/default-part.jpg',
+          infoText: r.infoText || '',
+          infoMeta: r.infoMeta || {},
+          sourceMenuId: r.sourceMenuId || r.id,
+          local: true,
+          glbFile: new File([r.glbBuffer], r.fileName || 'model.glb', {
+            type: r.mimeType || 'model/gltf-binary',
+          }),
+          glbUrl: null,
+        }))
+      );
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+const PipeRunMesh = React.memo(function PipeRunMesh({ pipeId, a, b, radius, color, onPipeRightClick, onPipePaintClick, getClientPoint, pipeTouchHoldDisabled }) {
+  const layout = useMemo(() => {
+    const ax = a[0];
+    const ay = a[1];
+    const az = a[2];
+    const bx = b[0];
+    const by = b[1];
+    const bz = b[2];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const dz = bz - az;
+    const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 1e-6) return null;
+    const mid = new THREE.Vector3((ax + bx) / 2, (ay + by) / 2, (az + bz) / 2);
+    const dir = new THREE.Vector3(dx / len, dy / len, dz / len);
+    const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+    return { mid, quat, len };
+  }, [a, b]);
+
+  const hold = useTouchHoldDelete(
+    getClientPoint,
+    (e) => {
+      if (typeof onPipeRightClick === 'function') onPipeRightClick(e, pipeId);
+    },
+    { disabled: !!pipeTouchHoldDisabled }
+  );
+
+  if (!layout) return null;
+
+  return (
+    <mesh
+      position={layout.mid}
+      quaternion={layout.quat}
+      userData={{ pipeRunId: pipeId }}
+      castShadow
+      receiveShadow
+      onPointerDown={(e) => {
+        hold.onPointerDown(e);
+        if (typeof onPipePaintClick === 'function') onPipePaintClick(e, pipeId);
+      }}
+      onPointerMove={(e) => hold.onPointerMove(e)}
+      onPointerUp={(e) => hold.onPointerUp(e)}
+      onPointerCancel={hold.onPointerCancel}
+      onContextMenu={(e) => {
+        e.stopPropagation();
+        if (typeof onPipeRightClick === 'function') onPipeRightClick(e, pipeId);
+      }}
+    >
+      <cylinderGeometry args={[radius, radius, layout.len, 28]} />
+      <meshStandardMaterial color={color || '#78716c'} roughness={0.42} metalness={0.4} />
+    </mesh>
+  );
+});
+
+/** Rohr nur zwischen Teilen aus der Parts-Bibliothek (WP / lokales Menü), nicht Voxel/Mannikin/… */
+function isPipeEligibleLibrarySceneModel(model) {
+  if (!model || model.type === 'TEST_WEIGHT' || !model.url) return false;
+  return model.partLibrarySourceId != null && String(model.partLibrarySourceId).length > 0;
+}
+
+function resolveLibraryPartSceneModelCenter(modelIdStr, sceneModels) {
+  const m = sceneModels.find((x) => String(x.id) === String(modelIdStr));
+  if (!isPipeEligibleLibrarySceneModel(m)) return null;
+  if (!m.position || m.position.length < 3) return null;
+  return m.position.map((n) => Number(Number(n).toFixed(4)));
+}
+
+const TABS = { PROJECTS: 'projects', GROUPS: 'groups', MATERIALS: 'materials', PROPS: 'props' };
 const APP_MODES = { STRUCTURE: 'structure', PROPS: 'props', PAINT: 'paint' };
 const FEM_SUPPORT_TYPES = { GROUND: 'ground', ROLLERS: 'rollers' };
+
+const TOUCH_HOLD_DELETE_MS = 550;
+const TOUCH_HOLD_MOVE_CANCEL_PX2 = 14 * 14;
+
+/** Tablet/Touch: kein zuverlässiger Rechtsklick auf dem Canvas — langer Druck löst dieselbe Logik wie das Kontextmenü (z. B. Löschen, Farbe entfernen). */
+function useTouchHoldDelete(getClientPoint, onHold, { disabled = false } = {}) {
+  const timerRef = useRef(null);
+  const startRef = useRef(null);
+  const ptrIdRef = useRef(null);
+  const holdEventRef = useRef(null);
+  const onHoldRef = useRef(onHold);
+  const disabledRef = useRef(disabled);
+  const getCpRef = useRef(getClientPoint);
+  onHoldRef.current = onHold;
+  disabledRef.current = disabled;
+  getCpRef.current = getClientPoint;
+
+  const clear = useCallback(() => {
+    if (timerRef.current != null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startRef.current = null;
+    ptrIdRef.current = null;
+    holdEventRef.current = null;
+  }, []);
+
+  const armIfTouch = useCallback((e) => {
+    const getCp = getCpRef.current;
+    if (disabledRef.current || typeof getCp !== 'function') return;
+    const coarse =
+      e.pointerType === 'touch' ||
+      e.pointerType === 'pen' ||
+      (typeof window !== 'undefined' &&
+        window.matchMedia &&
+        window.matchMedia('(pointer: coarse)').matches);
+    if (!coarse) return;
+    const p = getCp(e);
+    if (!p) return;
+    clear();
+    ptrIdRef.current = e.pointerId;
+    holdEventRef.current = e;
+    startRef.current = { x: p.clientX, y: p.clientY };
+    timerRef.current = setTimeout(() => {
+      const held = holdEventRef.current;
+      timerRef.current = null;
+      startRef.current = null;
+      ptrIdRef.current = null;
+      holdEventRef.current = null;
+      if (held) onHoldRef.current(held);
+    }, TOUCH_HOLD_DELETE_MS);
+  }, [clear]);
+
+  const onPointerMove = useCallback(
+    (e) => {
+      const getCp = getCpRef.current;
+      if (timerRef.current == null || ptrIdRef.current !== e.pointerId || !startRef.current || typeof getCp !== 'function') {
+        return;
+      }
+      const p = getCp(e);
+      if (!p) return;
+      const dx = p.clientX - startRef.current.x;
+      const dy = p.clientY - startRef.current.y;
+      if (dx * dx + dy * dy > TOUCH_HOLD_MOVE_CANCEL_PX2) clear();
+    },
+    [clear]
+  );
+
+  return useMemo(
+    () => ({
+      onPointerDown: armIfTouch,
+      onPointerMove,
+      onPointerUp: clear,
+      onPointerCancel: clear,
+    }),
+    [armIfTouch, clear, onPointerMove]
+  );
+}
+
+function TouchHoldMesh({
+  getClientPoint,
+  onContextMenu: ctxMenu,
+  holdDisabled,
+  onClick,
+  children,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  ...rest
+}) {
+  const hold = useTouchHoldDelete(getClientPoint, (e) => ctxMenu?.(e), { disabled: holdDisabled || !ctxMenu });
+  return (
+    <mesh
+      {...rest}
+      onContextMenu={ctxMenu}
+      onClick={onClick}
+      onPointerDown={(e) => {
+        hold.onPointerDown(e);
+        onPointerDown?.(e);
+      }}
+      onPointerMove={(e) => {
+        hold.onPointerMove(e);
+        onPointerMove?.(e);
+      }}
+      onPointerUp={(e) => {
+        hold.onPointerUp(e);
+        onPointerUp?.(e);
+      }}
+      onPointerCancel={hold.onPointerCancel}
+    >
+      {children}
+    </mesh>
+  );
+}
+
+function TouchHoldGroup({
+  getClientPoint,
+  onContextMenu: ctxMenu,
+  holdDisabled,
+  onClick,
+  children,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  ...rest
+}) {
+  const hold = useTouchHoldDelete(getClientPoint, (e) => ctxMenu?.(e), { disabled: holdDisabled || !ctxMenu });
+  return (
+    <group
+      {...rest}
+      onContextMenu={ctxMenu}
+      onClick={onClick}
+      onPointerDown={(e) => {
+        hold.onPointerDown(e);
+        onPointerDown?.(e);
+      }}
+      onPointerMove={(e) => {
+        hold.onPointerMove(e);
+        onPointerMove?.(e);
+      }}
+      onPointerUp={(e) => {
+        hold.onPointerUp(e);
+        onPointerUp?.(e);
+      }}
+      onPointerCancel={hold.onPointerCancel}
+    >
+      {children}
+    </group>
+  );
+}
+/** Kommunikations-Referenz für Präsentationen / UI (kein normierter Lastfall). */
+const FEM_REFERENCE_SCENARIO = {
+  tableLongFabets: 30,
+  tableWideFabets: 15,
+  legFabets: 10,
+  personMassKg: 120,
+  voxelEdgeMm: 75,
+};
+
+const femStressIndexToColor = (finalStress) => {
+  if (finalStress <= 2.0) return '#22c55e';
+  if (finalStress <= 6.0) return '#84cc16';
+  if (finalStress <= 15.0) return '#eab308';
+  if (finalStress <= 35.0) return '#f59e0b';
+  if (finalStress <= 70.0) return '#ef4444';
+  return '#991b1b';
+};
+
+const femStressIndexTierLabel = (finalStress) => {
+  if (finalStress <= 2.0) return 'niedrig';
+  if (finalStress <= 6.0) return 'leicht erhöht';
+  if (finalStress <= 15.0) return 'moderat';
+  if (finalStress <= 35.0) return 'erhöht';
+  if (finalStress <= 70.0) return 'hoch';
+  return 'sehr hoch';
+};
+
 const TOOLS = { 
   BUILD: 'build', CORE: 'core', MOVE: 'move', SHAPE_PANEL: 'shape_panel', SHAPE_PILLOW: 'shape_pillow',
   PAINT_LED: 'led', PAINT_ACOUSTIC: 'acoustic', PAINT_WOOD: 'wood', PAINT_MESH: 'mesh', PAINT_CERAMIC: 'ceramic',
-  PLACE_MANNNIKIN: 'mannikin', PLACE_TRIPOD: 'tripod', PLACE_PALLET: 'pallet', PLACE_WEIGHT: 'PLACE_WEIGHT', PLACE_PART: 'place_part'
+  PLACE_MANNNIKIN: 'mannikin', PLACE_TRIPOD: 'tripod', PLACE_PALLET: 'pallet', PLACE_WEIGHT: 'PLACE_WEIGHT', PLACE_PART: 'place_part',
+  PIPE_RUN: 'pipe_run'
 };
 
 const DEFAULT_CATALOG = {
@@ -81,27 +736,33 @@ const DEFAULT_TEXTURE_CATALOG = {
     { id: 'akustik', name: 'Akustik', items: [{ id: 'acoustic.jpg', name: 'acoustic.jpg', path: 'acoustic.jpg' }] }
   ]
 };
+const DEMO_PROJECTS_STORAGE_KEY = 'fabets_demo_projects_v1';
+const MAX_DEMO_PROJECTS = 12;
 
-const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode = 'translate' }) => {
+const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode = 'translate', previewLight = 1, previewLightYaw = 35 }) => {
   const gltf = useGLTF(modelUrl);
   const { scene } = gltf;
   const controlsRef = useRef();
   const orbitRef = useRef();
   const modelRef = useRef();
-  const { camera } = useThree();
+  const { camera, size } = useThree();
+  const lightFactor = THREE.MathUtils.clamp(Number(previewLight) || 1, 0.4, 2.5);
+  const yawRad = THREE.MathUtils.degToRad(Number(previewLightYaw) || 35);
+  const lightPos = useMemo(
+    () => [Math.cos(yawRad) * 10, 8, Math.sin(yawRad) * 10],
+    [yawRad]
+  );
 
   useEffect(() => {
     if (!modelRef.current || !scene || !camera) return;
     try {
-      // Preview normalisieren: sehr kleine oder sehr grosse GLBs automatisch in den Sucher fitten.
+      // Sucher: Orthogonalkamera — Mausrad skaliert die Ansicht gleichmäßig (kein perspektivisches „Weitwinkel“-Aufreißen).
       const rawBox = new THREE.Box3().setFromObject(modelRef.current);
       if (rawBox.isEmpty()) return;
       const rawSize = rawBox.getSize(new THREE.Vector3());
       const maxRawDim = Math.max(rawSize.x, rawSize.y, rawSize.z);
       if (!Number.isFinite(maxRawDim) || maxRawDim <= 0) return;
 
-      // Fabets-Props sind typischerweise auf ein Voxelvolumen (75mm) normiert.
-      // Deshalb nur sanft auf diesen Zielmaßstab einpassen, statt stark aufzublasen.
       const targetSpan = VOXEL_SIZE * 0.95;
       const fitScale = THREE.MathUtils.clamp(targetSpan / maxRawDim, 0.5, 2.0);
       modelRef.current.scale.setScalar(fitScale);
@@ -111,21 +772,38 @@ const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode 
       modelRef.current.position.set(-fitCenter.x, -fitCenter.y, -fitCenter.z);
 
       const fitSize = fitBox.getSize(new THREE.Vector3());
-      const maxDim = Math.max(fitSize.x, fitSize.y, fitSize.z);
-      const fov = THREE.MathUtils.degToRad(camera.fov || 50);
-      const distance = Math.max((maxDim / (2 * Math.tan(fov / 2))) * 2.4, VOXEL_SIZE * 2.5);
-      camera.position.set(0, 0, distance);
-      camera.near = 0.01;
-      camera.far = Math.max(10, distance * 12);
-      camera.lookAt(0, 0, 0);
-      camera.updateProjectionMatrix();
+      const maxDim = Math.max(fitSize.x, fitSize.y, fitSize.z, 1e-6);
+      const aspect = Math.max(size.width, 1) / Math.max(size.height, 1);
+      const viewHalf = Math.max(maxDim * 0.62, VOXEL_SIZE * 0.35);
+
+      if (camera.isOrthographicCamera) {
+        camera.left = -viewHalf * aspect;
+        camera.right = viewHalf * aspect;
+        camera.top = viewHalf;
+        camera.bottom = -viewHalf;
+        camera.zoom = 1;
+        const depth = Math.max(maxDim * 3.5, VOXEL_SIZE * 3.5);
+        camera.position.set(0, 0, depth);
+        camera.near = 0.001;
+        camera.far = Math.max(80, depth * 12);
+        camera.updateProjectionMatrix();
+        camera.lookAt(0, 0, 0);
+      } else {
+        const fov = THREE.MathUtils.degToRad(camera.fov || 50);
+        const distance = Math.max((maxDim / (2 * Math.tan(fov / 2))) * 2.4, VOXEL_SIZE * 2.5);
+        camera.position.set(0, 0, distance);
+        camera.near = 0.01;
+        camera.far = Math.max(10, distance * 12);
+        camera.lookAt(0, 0, 0);
+        camera.updateProjectionMatrix();
+      }
 
       if (orbitRef.current) {
         orbitRef.current.target.set(0, 0, 0);
         orbitRef.current.update();
       }
     } catch (err) {}
-  }, [scene, camera]);
+  }, [scene, camera, size.width, size.height]);
 
   useEffect(() => {
     if (!scene) return;
@@ -144,17 +822,28 @@ const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode 
       <TransformControls ref={controlsRef} mode={transformMode} translationSnap={0.075} rotationSnap={Math.PI / 2} scaleSnap={0.05} size={0.8} showX={!isCapturing} showY={!isCapturing} showZ={!isCapturing} enabled={!isCapturing}>
         <primitive ref={modelRef} object={scene} position={[0, 0, 0]} />
       </TransformControls>
-      <OrbitControls ref={orbitRef} enabled={!isCapturing} />
-      <ambientLight intensity={0.8} />
-      <directionalLight position={[10, 10, 10]} intensity={1} castShadow />
-      <ContactShadows position={[0, -2, 0]} opacity={0.5} scale={10} blur={1.5} />
+      <OrbitControls
+        ref={orbitRef}
+        enabled={!isCapturing}
+        enableDamping
+        dampingFactor={0.08}
+        minZoom={0.28}
+        maxZoom={10}
+        minPolarAngle={0.15}
+        maxPolarAngle={Math.PI - 0.15}
+        zoomSpeed={0.55}
+      />
+      <ambientLight intensity={0.9 * lightFactor} />
+      <hemisphereLight args={['#ffffff', '#dbeafe', 0.5 * lightFactor]} />
+      <directionalLight position={lightPos} intensity={0.9 * lightFactor} castShadow />
+      <ContactShadows position={[0, -2, 0]} opacity={0.22} scale={10} blur={1.8} />
     </>
   );
 };
 
-const UserModelPreview = ({ modelUrl, isCapturing = false, transformMode = 'translate' }) => {
+const UserModelPreview = ({ modelUrl, isCapturing = false, transformMode = 'translate', previewLight = 1, previewLightYaw = 35 }) => {
   if (!modelUrl) return null;
-  return <UserModelPreviewContent modelUrl={modelUrl} isCapturing={isCapturing} transformMode={transformMode} />;
+  return <UserModelPreviewContent modelUrl={modelUrl} isCapturing={isCapturing} transformMode={transformMode} previewLight={previewLight} previewLightYaw={previewLightYaw} />;
 };
 
 const sanitizeGlbScene = (root) => {
@@ -173,6 +862,74 @@ const sanitizeGlbScene = (root) => {
     });
   } catch (error) {}
   return root;
+};
+
+/** Meshes, die im Tab „Materials“ eine Kachel-Textur aus dem Katalog erhalten (Blender: Objektname z. B. „FabetsUV_Panel“ oder Custom Property fabets_uv_paint). Beispiel-Asset: public/panel.glb */
+const isFabetsUvPaintMesh = (child) => {
+  if (!child?.isMesh || child.userData?.isPropSocket) return false;
+  if (Array.isArray(child.material)) return false;
+  const n = String(child.name || '');
+  if (/^FabetsUV/i.test(n)) return true;
+  const ud = child.userData || {};
+  if (ud.fabetsUvPaint === true || ud.fabets_uv_paint === true) return true;
+  return false;
+};
+
+/**
+ * Farbe (PAINT) + optional Katalog-Material nur auf FabetsUV-Meshes; andere Meshes wie applyModelColor.
+ * @param {THREE.Texture|null} loadedMap — nur bei surfaceMatDef.texture
+ */
+const applySceneModelDerivedMaterials = (object, { color, surfaceMatDef, loadedMap }) => {
+  if (!object) return;
+  object.traverse((child) => {
+    if (!child?.isMesh || !child.material) return;
+    if (child.userData?.isPropSocket) return;
+    if (!child.userData.__baseMaterial) {
+      child.userData.__baseMaterial = Array.isArray(child.material) ? child.material.map((m) => m.clone()) : child.material.clone();
+    }
+    const baseMaterials = Array.isArray(child.userData.__baseMaterial) ? child.userData.__baseMaterial : [child.userData.__baseMaterial];
+    const uv = isFabetsUvPaintMesh(child);
+    const useCatalog =
+      uv && surfaceMatDef && surfaceMatDef.type !== 'video' && !Array.isArray(child.material);
+
+    if (useCatalog) {
+      const hasMap = !!(surfaceMatDef.texture && loadedMap);
+      const baseTint = surfaceMatDef.color || (hasMap ? '#ffffff' : '#888888');
+      const isChrome = !hasMap && baseTint === CHROME_COLOR;
+      const mat = new THREE.MeshStandardMaterial({
+        color: baseTint,
+        map: hasMap ? loadedMap : null,
+        roughness: surfaceMatDef.roughness ?? 0.8,
+        metalness: hasMap ? surfaceMatDef.metalness ?? 0 : isChrome ? 1 : surfaceMatDef.metalness ?? 0,
+        emissive: surfaceMatDef.emissive || '#000000',
+        emissiveIntensity: surfaceMatDef.emissiveIntensity || 0,
+        transparent: !!surfaceMatDef.transparent,
+        opacity: surfaceMatDef.transparent ? surfaceMatDef.opacity ?? 1 : 1,
+      });
+      if (hasMap && loadedMap) loadedMap.colorSpace = THREE.SRGBColorSpace;
+      child.material = mat;
+      child.castShadow = true;
+      child.receiveShadow = true;
+      return;
+    }
+
+    if (!color) {
+      const resetMaterials = baseMaterials.map((m) => m.clone());
+      child.material = Array.isArray(child.material) ? resetMaterials : resetMaterials[0];
+    } else {
+      const isChrome = color === CHROME_COLOR;
+      const nextMaterials = baseMaterials.map((m) => {
+        const nextMaterial = m.clone();
+        if (nextMaterial?.color) nextMaterial.color.set(color);
+        if ('metalness' in nextMaterial) nextMaterial.metalness = isChrome ? 1 : 0;
+        if ('roughness' in nextMaterial) nextMaterial.roughness = isChrome ? 0.1 : 0.8;
+        return nextMaterial;
+      });
+      child.material = Array.isArray(child.material) ? nextMaterials : nextMaterials[0];
+    }
+    child.castShadow = true;
+    child.receiveShadow = true;
+  });
 };
 
 const sanitizeVoxelScene = (root) => { return sanitizeGlbScene(root); };
@@ -239,20 +996,71 @@ const applyModelColor = (object, color) => {
   });
 };
 
-const SceneModelInstance = ({ model, onPointerDown, onPointerMove, onPointerUp, onContextMenu, onSelect, onPaint, activeColor, onBuildVoxel }) => {
+const SceneModelInstance = ({
+  model,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  onContextMenu,
+  onSelect,
+  onPaint,
+  activeColor,
+  onBuildVoxel,
+  getClientPoint,
+  touchHoldDisabled,
+  surfaceMatDef,
+  canApplySurfaceMaterial,
+  onApplySurfaceMaterial,
+}) => {
   const { scene } = useGLTF(model.url);
   // WICHTIG: Original-Nullpunkt des GLB beibehalten.
   // Props sollen um ihren konstruierten Objektursprung rotieren und nicht
   // automatisch auf ein Meshzentrum rezentriert werden.
-  const clonedScene = useMemo(() => {
-    const root = sanitizeGlbScene(scene.clone(true));
-    const axes = new THREE.AxesHelper(VOXEL_SIZE * 0.8);
-    axes.raycast = () => null;
-    axes.userData = { ...(axes.userData || {}), isDebugAxes: true };
-    root.add(axes);
-    return root;
-  }, [scene]);
-  useEffect(() => { applyModelColor(clonedScene, model.color); }, [clonedScene, model.color]);
+  const clonedScene = useMemo(() => sanitizeGlbScene(scene.clone(true)), [scene]);
+
+  useEffect(() => {
+    if (!clonedScene) return undefined;
+    let cancelled = false;
+    let disposableTex = null;
+
+    const applyNow = (map) => {
+      if (cancelled) {
+        map?.dispose();
+        return;
+      }
+      applySceneModelDerivedMaterials(clonedScene, {
+        color: model.color,
+        surfaceMatDef: surfaceMatDef && surfaceMatDef.type !== 'video' ? surfaceMatDef : null,
+        loadedMap: map ?? null,
+      });
+    };
+
+    if (!surfaceMatDef || surfaceMatDef.type === 'video' || !surfaceMatDef.texture) {
+      applyNow(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const loader = new THREE.TextureLoader();
+    loader.load(
+      resolveTextureSrc(surfaceMatDef.texture),
+      (tex) => {
+        disposableTex = tex;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        applyNow(tex);
+      },
+      undefined,
+      () => applyNow(null),
+    );
+
+    return () => {
+      cancelled = true;
+      if (disposableTex) disposableTex.dispose();
+    };
+  }, [clonedScene, model.color, model.librarySurfaceMaterial, surfaceMatDef]);
+
+  const hold = useTouchHoldDelete(getClientPoint, (e) => onContextMenu?.(e), { disabled: !!touchHoldDisabled || !onContextMenu });
 
   return (
     <primitive
@@ -266,12 +1074,29 @@ const SceneModelInstance = ({ model, onPointerDown, onPointerMove, onPointerUp, 
         event.stopPropagation();
         if (event.object.userData.isPropSocket && onBuildVoxel) { onBuildVoxel(event); return; }
         if (!event?.object?.isMesh) return;
+        if (canApplySurfaceMaterial && onApplySurfaceMaterial && isFabetsUvPaintMesh(event.object)) {
+          onApplySurfaceMaterial();
+          return;
+        }
         if (activeColor) { if (onPaint) onPaint(event); return; }
         if (onSelect) onSelect(event);
       }}
-      onPointerDown={(event) => { event.stopPropagation(); if (!event?.object?.isMesh) return; if (onPointerDown) onPointerDown(event); }}
-      onPointerMove={(event) => { event.stopPropagation(); if (onPointerMove) onPointerMove(event); }}
-      onPointerUp={onPointerUp}
+      onPointerDown={(event) => {
+        hold.onPointerDown(event);
+        event.stopPropagation();
+        if (!event?.object?.isMesh) return;
+        if (onPointerDown) onPointerDown(event);
+      }}
+      onPointerMove={(event) => {
+        hold.onPointerMove(event);
+        event.stopPropagation();
+        if (onPointerMove) onPointerMove(event);
+      }}
+      onPointerUp={(event) => {
+        hold.onPointerUp(event);
+        if (onPointerUp) onPointerUp(event);
+      }}
+      onPointerCancel={hold.onPointerCancel}
     />
   );
 };
@@ -289,20 +1114,33 @@ const MetaVoxelCloud = ({ voxels, color = '#94a3b8' }) => {
   );
 };
 
-const CameraController = ({ resetTrigger, contentRef, isPerspective, cameraView }) => {
+const CameraController = ({ resetTrigger, contentRef, fitTargetRef, isPerspective, cameraView }) => {
   const { camera, controls, size } = useThree();
   useEffect(() => {
     if (controls) {
       const center = new THREE.Vector3(0, 0, 0);
       let radius = 0.5;
       const fitBox = new THREE.Box3();
-      if (contentRef?.current) {
+      let hasBox = false;
+      if (fitTargetRef?.current) {
+        fitTargetRef.current.updateWorldMatrix(true, true);
+        fitBox.setFromObject(fitTargetRef.current);
+        hasBox = !fitBox.isEmpty();
+      }
+      if (!hasBox && contentRef?.current) {
+        contentRef.current.updateWorldMatrix(true, true);
         fitBox.setFromObject(contentRef.current);
-        if (!fitBox.isEmpty()) {
-          fitBox.getCenter(center);
-          radius = fitBox.getBoundingSphere(new THREE.Sphere()).radius;
-        }
-      } else { fitBox.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1)); }
+        hasBox = !fitBox.isEmpty();
+      }
+      if (!hasBox) {
+        fitBox.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+      }
+      fitBox.getCenter(center);
+      {
+        const sph = new THREE.Sphere();
+        fitBox.getBoundingSphere(sph);
+        radius = Math.max(sph.radius, 0.08);
+      }
 
       if (camera.isPerspectiveCamera && isPerspective) {
         const direction = cameraView === 'front'
@@ -332,15 +1170,34 @@ const CameraController = ({ resetTrigger, contentRef, isPerspective, cameraView 
         const isBack = cameraView === 'back';
         const isRight = cameraView === 'right';
         const isLeft = cameraView === 'left';
-        const spanX = isTop || isFront ? size2d.x : size2d.z;
-        const spanY = isTop || isBottom ? size2d.z : size2d.y;
-        const halfWidth = Math.max(spanX * 0.505, VOXEL_SIZE * 1.2);
-        const halfHeight = Math.max(spanY * 0.505, VOXEL_SIZE * 1.2);
+        /** Sichtbare Ausdehnung in der Bildebene (horizontal × vertikal in Weltkoordinaten) */
+        let spanH;
+        let spanV;
+        if (isTop || isBottom) {
+          spanH = size2d.x;
+          spanV = size2d.z;
+        } else if (isFront || isBack) {
+          spanH = size2d.x;
+          spanV = size2d.y;
+        } else if (isRight || isLeft) {
+          spanH = size2d.z;
+          spanV = size2d.y;
+        } else {
+          spanH = Math.max(size2d.x, size2d.z);
+          spanV = size2d.y;
+        }
+        const halfWidth = Math.max(spanH * 0.5 + VOXEL_SIZE * 0.6, VOXEL_SIZE * 1.2);
+        const halfHeight = Math.max(spanV * 0.5 + VOXEL_SIZE * 0.6, VOXEL_SIZE * 1.2);
         const aspect = size.width / Math.max(size.height, 1);
         let left = -halfWidth, right = halfWidth, top = halfHeight, bottom = -halfHeight;
         if (halfWidth / halfHeight > aspect) { top = halfWidth / aspect; bottom = -top; } 
         else { right = halfHeight * aspect; left = -right; }
-        camera.left = left; camera.right = right; camera.top = top; camera.bottom = bottom;
+        const margin = 1.06;
+        camera.left = left * margin;
+        camera.right = right * margin;
+        camera.top = top * margin;
+        camera.bottom = bottom * margin;
+        camera.zoom = 1;
         const maxDim = Math.max(size2d.x, size2d.y, size2d.z, 1);
         camera.near = 0.1; camera.far = maxDim * 20 + 10;
         if (isTop) {
@@ -365,20 +1222,72 @@ const CameraController = ({ resetTrigger, contentRef, isPerspective, cameraView 
         camera.lookAt(center);
         camera.updateProjectionMatrix();
       }
-      controls.target.copy(center); controls.update();
+      controls.target.copy(center);
+      /** Orbit: Rest-Deltas ( damping ) verwerfen, ohne Controls neu zu mounten — sonst verfälscht das die framed Kamera bzw. den Fit. */
+      if (typeof controls.update === 'function') {
+        const prevDamp = controls.enableDamping;
+        controls.enableDamping = false;
+        controls.update();
+        controls.enableDamping = prevDamp;
+        if (prevDamp) controls.update();
+      }
     }
-  }, [resetTrigger, camera, controls, contentRef, size, isPerspective, cameraView]);
+  }, [resetTrigger, camera, controls, contentRef, fitTargetRef, size, isPerspective, cameraView]);
   return null;
 };
 
-const ImportedModel = ({ prop, onRightClick, onClick }) => {
+/** Yaw/Pitch für Projekt-Snapshot aus derselben inv(Kamera)-Orientierung wie der GLB-Nav-Würfel (inkl. TOP/BOTTOM Ry-Fix). */
+const ViewCubeOrbitSync = ({ resetEpoch, cameraView, setYaw, setPitch }) => {
+  const { camera } = useThree();
+  const lastEulerKey = useRef('');
+  const eulerWork = useRef(new THREE.Euler());
+  const quatInv = useRef(new THREE.Quaternion());
+  const quatNav = useRef(new THREE.Quaternion());
+  const qY180 = useRef(new THREE.Quaternion());
+  useEffect(() => {
+    lastEulerKey.current = '';
+  }, [resetEpoch, cameraView]);
+  useFrame(() => {
+    if (!camera?.quaternion) return;
+    quatInv.current.copy(camera.quaternion).invert();
+    const needsTopBottomAzimuthFix = cameraView === 'top' || cameraView === 'bottom';
+    if (needsTopBottomAzimuthFix) {
+      qY180.current.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
+      quatNav.current.copy(qY180.current).multiply(quatInv.current);
+    } else {
+      quatNav.current.copy(quatInv.current);
+    }
+    eulerWork.current.setFromQuaternion(quatNav.current, 'YXZ');
+    let yawDeg = THREE.MathUtils.radToDeg(eulerWork.current.y);
+    let pitchDeg = THREE.MathUtils.radToDeg(eulerWork.current.x);
+    yawDeg = ((yawDeg % 360) + 360) % 360;
+    pitchDeg = Math.max(-88, Math.min(88, pitchDeg));
+    const eulerKey = `${yawDeg.toFixed(2)}_${pitchDeg.toFixed(2)}_${THREE.MathUtils.radToDeg(eulerWork.current.z).toFixed(2)}`;
+    if (eulerKey !== lastEulerKey.current) {
+      lastEulerKey.current = eulerKey;
+      setYaw(yawDeg);
+      setPitch(pitchDeg);
+    }
+  });
+  return null;
+};
+
+const ImportedModel = ({ prop, onRightClick, onClick, getClientPoint, touchHoldDisabled }) => {
   const { scene } = useGLTF(prop.glb);
   const clonedScene = useMemo(() => sanitizeGlbScene(scene.clone(true)), [scene]);
   useEffect(() => { applyModelColor(clonedScene, prop.color); }, [clonedScene, prop.color]);
+  const hold = useTouchHoldDelete(getClientPoint, (e) => onRightClick?.(e), { disabled: !!touchHoldDisabled || !onRightClick });
   return (
     <primitive object={clonedScene} position={prop.position} scale={0.01} onContextMenu={onRightClick}
       onClick={(event) => { event.stopPropagation(); if (!event?.object?.isMesh) return; if (onClick) onClick(event); }}
-      onPointerDown={(event) => { event.stopPropagation(); if (!event?.object?.isMesh) return; }}
+      onPointerDown={(event) => {
+        hold.onPointerDown(event);
+        event.stopPropagation();
+        if (!event?.object?.isMesh) return;
+      }}
+      onPointerMove={(e) => hold.onPointerMove(e)}
+      onPointerUp={(e) => hold.onPointerUp(e)}
+      onPointerCancel={hold.onPointerCancel}
     />
   );
 };
@@ -415,8 +1324,11 @@ const CenteredVideoMaterial = ({ url }) => {
   return <meshBasicMaterial map={texture} toneMapped={false} />;
 };
 
-const getVoxelStressColor = (voxel, allVoxels, models, supportType = FEM_SUPPORT_TYPES.GROUND) => {
-  if (!voxel || !voxel.position || !allVoxels || allVoxels.length === 0) return "#22c55e";
+/** Rückgabe: dimensionslose Raster-Lastpfad-Kennzahl + Farbstufe (heuristisches Modell, kein FEM-Nachweis). */
+const computeVoxelStressMetrics = (voxel, allVoxels, models, supportType = FEM_SUPPORT_TYPES.GROUND, pipeRuns = []) => {
+  if (!voxel || !voxel.position || !allVoxels || allVoxels.length === 0) {
+    return { finalStress: 0, color: '#22c55e' };
+  }
   const isRollerSupport = supportType === FEM_SUPPORT_TYPES.ROLLERS;
 
   const GRID = 0.075;
@@ -479,6 +1391,56 @@ const getVoxelStressColor = (voxel, allVoxels, models, supportType = FEM_SUPPORT
         }
       }
     });
+  }
+
+  const pipeSupportKeys = new Set();
+  // 2b. Rohr: Hohlkörper-Masse (Wand ~2 mm) + Stützzone entlang der Achse (stabile Verbindung)
+  if (pipeRuns.length > 0) {
+    const STEEL_KG_M3 = 7850;
+    const smearR = GRID * 3;
+    const supportR = GRID * 1.4;
+    for (const run of pipeRuns) {
+      if (!run?.a || !run?.b || run.a.length < 3 || run.b.length < 3) continue;
+      const [ax, ay, az] = run.a;
+      const [bx, by, bz] = run.b;
+      const rdx = bx - ax;
+      const rdy = by - ay;
+      const rdz = bz - az;
+      const rlen = Math.sqrt(rdx * rdx + rdy * rdy + rdz * rdz);
+      if (rlen < 1e-7) continue;
+      const rOuter = run.radius != null ? run.radius : PIPE_ONE_INCH_RADIUS_M;
+      const rInner = Math.max(0, rOuter - PIPE_WALL_THICKNESS_M);
+      const vol = Math.PI * (rOuter * rOuter - rInner * rInner) * rlen;
+      const massKg = vol * STEEL_KG_M3;
+      const totalAddedLoad = massKg / 5;
+      const steps = Math.max(6, Math.min(36, Math.ceil(rlen / (GRID * 0.6))));
+      const perSample = totalAddedLoad / (steps + 1);
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const px = ax + t * rdx;
+        const py = ay + t * rdy;
+        const pz = az + t * rdz;
+        let affected = [];
+        let wsum = 0;
+        for (const node of voxelMap.values()) {
+          const v = node.voxel;
+          const dist = Math.hypot(v.position[0] - px, v.position[1] - py, v.position[2] - pz);
+          if (dist <= supportR && rlen >= GRID * 0.2) {
+            pipeSupportKeys.add(node.key);
+          }
+          if (dist <= smearR) {
+            const w = 1 - dist / smearR;
+            affected.push({ node, w });
+            wsum += w;
+          }
+        }
+        if (wsum > 0) {
+          for (const item of affected) {
+            item.node.load += perSample * (item.w / wsum);
+          }
+        }
+      }
+    }
   }
 
   // 3. Dijkstra (Cost Map)
@@ -561,7 +1523,7 @@ const getVoxelStressColor = (voxel, allVoxels, models, supportType = FEM_SUPPORT
   // 6. Finale Auswertung
   const targetKey = getKey(voxel.position[0], voxel.position[1], voxel.position[2]);
   const targetNode = voxelMap.get(targetKey);
-  if (!targetNode || targetNode.cost === Infinity) return "#22c55e";
+  if (!targetNode || targetNode.cost === Infinity) return { finalStress: 0, color: '#22c55e' };
 
   const [vx, vy, vz] = voxel.position;
   let sameLevelNeighbors = 0;
@@ -570,19 +1532,21 @@ const getVoxelStressColor = (voxel, allVoxels, models, supportType = FEM_SUPPORT
   }
   const swayPenalty = isRollerSupport && vy > groundY + TOLERANCE && sameLevelNeighbors <= 1 ? 2.5 : 0;
 
+  // Gut vernetzte waagrechte Nachbarn: Lastpfade splitten realistischer → etwas niedrigere Biegekennzahl im Rastermodell.
+  const neighborRelief = sameLevelNeighbors >= 3 ? 0.72 : sameLevelNeighbors === 2 ? 0.88 : 1.0;
+
   const spanStress = targetNode.cost * (isRollerSupport ? 1.0 : 0.8);
-  const bendingStress = (diffusedMoments.get(targetKey) || 0) * (isRollerSupport ? 1.15 : 1.0);
+  const pipeSupportBend = pipeSupportKeys.has(targetKey) ? PIPE_FEM_SUPPORT_BEND_FACTOR : 1.0;
+  const bendingStress = (diffusedMoments.get(targetKey) || 0) * (isRollerSupport ? 1.15 : 1.0) * neighborRelief * pipeSupportBend;
   const finalStress = spanStress + bendingStress + swayPenalty;
 
-  if (finalStress <= 2.0) return "#22c55e"; // Grün
-  if (finalStress <= 6.0) return "#84cc16"; // Hellgrün
-  if (finalStress <= 15.0) return "#eab308"; // Gelb
-  if (finalStress <= 35.0) return "#f59e0b"; // Orange
-  if (finalStress <= 70.0) return "#ef4444"; // Rot
-  return "#991b1b"; // Dunkelrot
+  return { finalStress, color: femStressIndexToColor(finalStress) };
 };
 
-const FABETS_VOXEL = ({ position, quaternion, id, scale = 1, color, paintedFaces, onVoxelClick, onVoxelRightClick, onVoxelPointerMove, onVoxelPointerDown, onVoxelPointerUp, onPointerMove, onPointerDown, onPointerUp, userData, formDefs, materialDefs, voxelList, selectedVoxels, isBuildSocketMode, isStaticsActive = false, stressColor = '#22c55e', showDyneemaCables = true }) => {
+const getVoxelStressColor = (voxel, allVoxels, models, supportType = FEM_SUPPORT_TYPES.GROUND, pipeRuns = []) =>
+  computeVoxelStressMetrics(voxel, allVoxels, models, supportType, pipeRuns).color;
+
+const FABETS_VOXEL = ({ position, quaternion, id, scale = 1, color, paintedFaces, onVoxelClick, onVoxelRightClick, onVoxelPointerMove, onVoxelPointerDown, onVoxelPointerUp, onPointerMove, onPointerDown, onPointerUp, userData, formDefs, materialDefs, voxelList, selectedVoxels, isBuildSocketMode, isStaticsActive = false, stressColor = '#22c55e', showDyneemaCables = true, getClientPoint, touchHoldDeleteDisabled = false }) => {
   const voxelRef = useRef(null);
   const currentVoxelSize = 0.075 * scale;
   const { nodes, materials } = useGLTF(process.env.PUBLIC_URL + '/onevoxel.glb');
@@ -704,21 +1668,44 @@ const FABETS_VOXEL = ({ position, quaternion, id, scale = 1, color, paintedFaces
   const handleVoxelPointerUp = onPointerUp || onVoxelPointerUp;
   const voxelUserData = { isVoxel: true, ...(userData || {}) };
 
+  const touchHold = useTouchHoldDelete(
+    getClientPoint,
+    (e) => onVoxelRightClick(e, id, 'voxel'),
+    { disabled: touchHoldDeleteDisabled || typeof onVoxelRightClick !== 'function' }
+  );
+
   return (
     <group ref={voxelRef} position={position} quaternion={quaternion} scale={scale} userData={voxelUserData}
       onClick={(e) => { e.stopPropagation(); if (!e?.object?.isMesh) return; onVoxelClick(e, id, position); }}
       onContextMenu={(e) => onVoxelRightClick(e, id, 'voxel')}
-      onPointerMove={handleVoxelPointerMove}
-      onPointerDown={handleVoxelPointerDown}
-      onPointerUp={handleVoxelPointerUp}>
+      onPointerMove={(e) => {
+        touchHold.onPointerMove(e);
+        if (handleVoxelPointerMove) handleVoxelPointerMove(e);
+      }}
+      onPointerDown={(e) => {
+        touchHold.onPointerDown(e);
+        if (handleVoxelPointerDown) handleVoxelPointerDown(e);
+      }}
+      onPointerUp={(e) => {
+        touchHold.onPointerUp(e);
+        if (handleVoxelPointerUp) handleVoxelPointerUp(e);
+      }}
+      onPointerCancel={touchHold.onPointerCancel}>
       {selectedVoxels.includes(id) && (
-        <mesh raycast={() => null}>
-          <boxGeometry args={[VOXEL_SIZE * 1.05, VOXEL_SIZE * 1.05, VOXEL_SIZE * 1.05]} />
-          <meshBasicMaterial color="#00eeff" wireframe />
-        </mesh>
+        <group raycast={() => null} renderOrder={900}>
+          <mesh>
+            <boxGeometry args={[VOXEL_SIZE * 1.12, VOXEL_SIZE * 1.12, VOXEL_SIZE * 1.12]} />
+            <meshBasicMaterial color="#38bdf8" transparent opacity={0.22} depthWrite={false} toneMapped={false} />
+          </mesh>
+          <mesh raycast={() => null}>
+            <boxGeometry args={[VOXEL_SIZE * 1.12, VOXEL_SIZE * 1.12, VOXEL_SIZE * 1.12]} />
+            <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+            <Edges color="#0ea5e9" threshold={15} />
+          </mesh>
+        </group>
       )}
       {/* Invisible hitbox — sole raycast target; BoxGeometry gives clean ±X/Y/Z face normals */}
-      <mesh userData={{ isVoxel: true, isHitbox: true }}>
+      <mesh userData={{ isVoxel: true, isHitbox: true, voxelId: id }}>
         <boxGeometry args={[VOXEL_SIZE, VOXEL_SIZE, VOXEL_SIZE]} />
         <meshBasicMaterial transparent opacity={0} depthWrite={false} />
       </mesh>
@@ -841,11 +1828,6 @@ const FABETS_VOXEL = ({ position, quaternion, id, scale = 1, color, paintedFaces
   );
 };
 
-const SoftAxesHelper = ({ size = 1.2, position = [0, 0.001, 0] }) => {
-  const axesRef = useRef(null);
-  useEffect(() => { if (!axesRef.current) return; axesRef.current.setColors(new THREE.Color('#efd6de'), new THREE.Color('#d8efde'), new THREE.Color('#d9e8f7')); }, []);
-  return <group raycast={() => null}><axesHelper ref={axesRef} args={[size]} position={position} /></group>;
-};
 export default function Studio() {
   const [activeTab, setActiveTab] = useState(TABS.PROPS);
   const [appMode, setAppMode] = useState(APP_MODES.PROPS);
@@ -870,19 +1852,21 @@ export default function Studio() {
   const [resetCam, setResetCam] = useState(0);
   const [isPerspective, setIsPerspective] = useState(true);
   const [cameraView, setCameraView] = useState('iso');
-  const [viewCubeYaw, setViewCubeYaw] = useState(-34);
-  const showSceneHud = false;
+  const [viewCubeYaw, setViewCubeYaw] = useState(VIEW_CUBE_ISO.yaw);
+  const [viewCubePitch, setViewCubePitch] = useState(VIEW_CUBE_ISO.pitch);
   const [isExporting, setIsExporting] = useState(false);
   const [hdri, setHdri] = useState('city');
   const contentRef = useRef();
   const exportGroupRef = useRef();
+  /** Nur Inhalt für Kamera-Fit (Ortho/Perspektive): ohne Meta-Demo, Spiegel-Hilfsflächen */
+  const cameraFitRef = useRef();
   const [usdzEmail, setUsdzEmail] = useState('mischa.schaub@virtualvalley.ch');
   const [isSendingUsdEmail, setIsSendingUsdEmail] = useState(false);
   const [lastUsdzSizeBytes, setLastUsdzSizeBytes] = useState(null);
   const [isPreparingUsdz, setIsPreparingUsdz] = useState(false);
   const [envIntensity, setEnvIntensity] = useState(1.0);
   const [envBlur, setEnvBlur] = useState(0.0);
-  const [showHdriBackground, setShowHdriBackground] = useState(true);
+  const [showHdriBackground, setShowHdriBackground] = useState(false);
   const [dirLightIntensity, setDirLightIntensity] = useState(1.2);
   const [ambientLightIntensity, setAmbientLightIntensity] = useState(0.2);
   const [tripodLightIntensity, setTripodLightIntensity] = useState(10);
@@ -897,6 +1881,7 @@ export default function Studio() {
   const [metaBackrestAngle, setMetaBackrestAngle] = useState(22);
   const [metaHeadrestAngle, setMetaHeadrestAngle] = useState(8);
   const [isMirrorXActive, setIsMirrorXActive] = useState(false);
+  const [isMirrorZActive, setIsMirrorZActive] = useState(false);
   const [isStaticsActive, setIsStaticsActive] = useState(false);
   const [showDyneemaCables, setShowDyneemaCables] = useState(true);
   const [femSupportType, setFemSupportType] = useState(FEM_SUPPORT_TYPES.GROUND);
@@ -914,24 +1899,75 @@ export default function Studio() {
     if (idx >= 0) return fromWpUrl.slice(0, idx + marker.length).replace(/\/+$/, '');
     return fromWpUrl.replace(/\/+$/, '');
   }, []);
+  const WP_API_KEY = process.env.REACT_APP_USDZ_MAIL_API_KEY || '';
+  const wpProjectsEndpoint = wpApiBaseUrl ? `${wpApiBaseUrl}/fabets/v1/projects` : '';
   const isAdminUploadsEnabled = String(process.env.REACT_APP_ENABLE_ADMIN_UPLOADS || '').toLowerCase() === 'true';
+  const enableFabetsAdminSweeper = String(process.env.REACT_APP_ENABLE_FABETS_ADMIN_SWEEPER || '').toLowerCase() === 'true';
 
   const [isSavingToWP, setIsSavingToWP] = useState(false);
   const [wpSaveMessage, setWpSaveMessage] = useState('');
   const [wpProjectTitle, setWpProjectTitle] = useState('Mein 3D-Entwurf');
+  const [projectDescription, setProjectDescription] = useState('');
+  /** 'scene' = Demo-/Szenenbibliothek (HDRI etc.), 'assembly' = Baugruppen-Library */
+  const [projectSaveTarget, setProjectSaveTarget] = useState('scene');
+  const [demoProjects, setDemoProjects] = useState([]);
   const [propMetaForm, setPropMetaForm] = useState({ description: '', source: '', price: '', currency: 'CHF', link: '' });
   const [isCaptureMode, setIsCaptureMode] = useState(false);
   const [userFile, setUserFile] = useState(null);
   const [userModelUrl, setUserModelUrl] = useState(null);
   const [userModelThumbUrl, setUserModelThumbUrl] = useState(null);
+  const [propPreviewLight, setPropPreviewLight] = useState(1.2);
+  const [propPreviewLightYaw, setPropPreviewLightYaw] = useState(35);
   const [isThumbCaptureBusy, setIsThumbCaptureBusy] = useState(false);
   const [glbUploadMode, setGlbUploadMode] = useState(false);
   const [customLibraryParts, setCustomLibraryParts] = useState([]);
+  const [customPartsIdbReady, setCustomPartsIdbReady] = useState(false);
+  const [subgroupCategories, setSubgroupCategories] = useState([]);
+  const [subgroupModules, setSubgroupModules] = useState([]);
+  const [newSubgroupCategoryName, setNewSubgroupCategoryName] = useState('');
+  const [newSubgroupModuleName, setNewSubgroupModuleName] = useState('');
+  const [selectedSubgroupCategoryId, setSelectedSubgroupCategoryId] = useState('cat-default');
   const [isShowingPlaceboFeedback, setIsShowingPlaceboFeedback] = useState(false);
   const [libraryRefreshTrigger, setLibraryRefreshTrigger] = useState(0);
+  const [fabetsMenuEditorMode, setFabetsMenuEditorMode] = useState(false);
+  const [fabetsMenuEditTarget, setFabetsMenuEditTarget] = useState(null);
+  const [showLeftPanelTutorial, setShowLeftPanelTutorial] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      return localStorage.getItem(LEFT_PANEL_SHOW_TUTORIAL_STORAGE_KEY) !== '0';
+    } catch (_) {
+      return true;
+    }
+  });
+
+  const { themeId, setThemeId, themes: appearanceThemes } = useFabetsTheme();
+
+  const [voxelBuildMenu, setVoxelBuildMenu] = useState(() => {
+    if (typeof window === 'undefined') return DEFAULT_VOXEL_BUILD_MENU;
+    try {
+      const raw = localStorage.getItem(VOXEL_BUILD_MENU_STORAGE_KEY);
+      if (!raw) return DEFAULT_VOXEL_BUILD_MENU;
+      const parsed = JSON.parse(raw);
+      return {
+        ...DEFAULT_VOXEL_BUILD_MENU,
+        title: typeof parsed.title === 'string' ? parsed.title : DEFAULT_VOXEL_BUILD_MENU.title,
+        body: typeof parsed.body === 'string' ? parsed.body : DEFAULT_VOXEL_BUILD_MENU.body,
+        thumb:
+          typeof parsed.thumb === 'string' && String(parsed.thumb).trim()
+            ? String(parsed.thumb).trim()
+            : DEFAULT_VOXEL_BUILD_MENU.thumb,
+      };
+    } catch (e) {
+      return DEFAULT_VOXEL_BUILD_MENU;
+    }
+  });
+  /** Szene-Overlay: Prop-Infos nur nach Klick auf „i“ (nicht Hover). */
+  const [propLibraryHoverDetail, setPropLibraryHoverDetail] = useState(null);
+  const [pipeRuns, setPipeRuns] = useState([]);
+  /** Zwei Endpunkte für Rohr: `sceneModels.id` (nur Parts-Bibliothek, siehe partLibrarySourceId). */
+  const [pipeRunPropPick, setPipeRunPropPick] = useState({ a: null, b: null });
   const [isCapturing, setIsCapturing] = useState(false);
-  const [transformMode, setTransformMode] = useState('translate');
-  const [dragModeUi, setDragModeUi] = useState({ visible: false, freeMove: false });
+  const [transformMode] = useState('translate');
   const [activeModelId, setActiveModelId] = useState(null);
   const [pendingPlacementModelId, setPendingPlacementModelId] = useState(null);
   const [activeMenuProp, setActiveMenuProp] = useState(null);
@@ -950,16 +1986,60 @@ export default function Studio() {
   const isPaintMode = appMode === APP_MODES.PAINT;
   const isStructureMode = appMode === APP_MODES.STRUCTURE;
   const isPropsMode = appMode === APP_MODES.PROPS;
-  const isVoxelBuildContext = activeTab === TABS.PROPS && [TOOLS.BUILD, TOOLS.CORE, TOOLS.MOVE].includes(activeTool);
-  
+  const isVoxelBuildContext = activeTab === TABS.PROPS && activeTool === TOOLS.BUILD;
+
+  /** iPad / Touch: ein Finger steuert sonst OrbitControls (TOUCH_ROTATE) und blockiert Voxel-Extrudieren. */
+  const [isPrimaryCoarsePointer, setIsPrimaryCoarsePointer] = useState(false);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(pointer: coarse)');
+    const apply = () => setIsPrimaryCoarsePointer(!!mq.matches);
+    apply();
+    mq.addEventListener('change', apply);
+    return () => mq.removeEventListener('change', apply);
+  }, []);
+  const suppressTouchOrbitWhileBuilding =
+    isPrimaryCoarsePointer && activeTab === TABS.PROPS && activeTool === TOOLS.BUILD;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(VOXEL_BUILD_MENU_STORAGE_KEY, JSON.stringify(voxelBuildMenu));
+    } catch (e) {
+      /* ignore quota */
+    }
+  }, [voxelBuildMenu]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LEFT_PANEL_SHOW_TUTORIAL_STORAGE_KEY, showLeftPanelTutorial ? '1' : '0');
+    } catch (_) {
+      /* ignore */
+    }
+  }, [showLeftPanelTutorial]);
+
+  useEffect(() => {
+    if (activeTool !== TOOLS.PIPE_RUN) setPipeRunPropPick({ a: null, b: null });
+  }, [activeTool]);
+  /** CORE- und Auswahl-Werkzeug entfernt: alter Zustand auf Rahmen setzen. */
+  useEffect(() => {
+    if (!propLibraryHoverDetail) return;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setPropLibraryHoverDetail(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [propLibraryHoverDetail]);
+
   const canvasRef = useRef(null);
   const sceneOverlayRef = useRef(null);
+  const [isIphoneStudioUi] = useState(() => detectIphoneStudio());
+  /** iPhone-UI: Vollbild-Sheets statt fester Seitenleisten — null | 'nav' (linkes Werkzeugpanel) | 'stats' (rechtes Datenpanel) */
+  const [iphoneSheet, setIphoneSheet] = useState(null);
   const domCanvasRef = useRef(null);
   const sceneRef = useRef(null);
   const glRef = useRef(null);
   const activeCameraRef = useRef(null);
   const raycasterRef = useRef(new THREE.Raycaster());
-  const dropPlaneRef = useRef(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0));
   const modelDragStateRef = useRef({ isDragging: false, modelId: null, pointerId: null });
   const lastPointerClientRef = useRef(null);
   const lastMousePosRef = useRef({ x: 0, y: 0 });
@@ -970,16 +2050,94 @@ export default function Studio() {
   const partDragActivationRef = useRef({ armed: false, startX: 0, startY: 0 });
   const pendingPlacementModelIdRef = useRef(null);
   const thumbPreviewCanvasRef = useRef(null);
-  
+  /** Haupt-Szene: Orbit; Nav-Würfel-GLB (Hud) – Ziehen dreht die Kamera (Szene) in Perspektive */
+  const orbitControlsRef = useRef(null);
   const tempSnapVectorsRef = useRef({
     pointer: new THREE.Vector2(), hitPoint: new THREE.Vector3(), worldNormal: new THREE.Vector3(),
     worldPosition: new THREE.Vector3(), voxelCenterWorld: new THREE.Vector3(), faceCenterLocal: new THREE.Vector3(),
     faceCenterWorld: new THREE.Vector3(), localPosition: new THREE.Vector3(), localNormal: new THREE.Vector3(),
     normalMatrix: new THREE.Matrix3(), alignQuat: new THREE.Quaternion(), spinQuat: new THREE.Quaternion(), finalQuat: new THREE.Quaternion()
   });
+  const fetchDemoProjectsFromWp = useCallback(async () => {
+    if (!wpProjectsEndpoint) return false;
+    try {
+      const response = await fetch(`${wpProjectsEndpoint}?_t=${Date.now()}`, { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json();
+      const incoming = Array.isArray(payload?.items) ? payload.items : [];
+      setDemoProjects(incoming.filter((entry) => entry && typeof entry === 'object'));
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }, [wpProjectsEndpoint]);
 
   useEffect(() => { sceneModelsRef.current = sceneModels; }, [sceneModels]);
   useEffect(() => { pendingPlacementModelIdRef.current = pendingPlacementModelId; }, [pendingPlacementModelId]);
+  useEffect(() => {
+    if (wpProjectsEndpoint) return;
+    try {
+      const raw = localStorage.getItem(DEMO_PROJECTS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      setDemoProjects(parsed.filter((entry) => entry && typeof entry === 'object'));
+    } catch (error) {}
+  }, [wpProjectsEndpoint]);
+  useEffect(() => {
+    if (wpProjectsEndpoint) return;
+    try {
+      localStorage.setItem(DEMO_PROJECTS_STORAGE_KEY, JSON.stringify(demoProjects));
+    } catch (error) {}
+  }, [demoProjects, wpProjectsEndpoint]);
+  useEffect(() => {
+    if (!wpProjectsEndpoint) return;
+    fetchDemoProjectsFromWp();
+  }, [wpProjectsEndpoint, fetchDemoProjectsFromWp]);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadCustomLibraryPartsFromIdb()
+      .then((loaded) => {
+        if (cancelled) return;
+        if (loaded.length > 0) setCustomLibraryParts(loaded);
+        setCustomPartsIdbReady(true);
+      })
+      .catch(() => {
+        if (!cancelled) setCustomPartsIdbReady(true);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const db = await openFabetsStudioIdb();
+        let cats = await idbGetAllFromStore(db, SUBGROUP_CATEGORIES_STORE);
+        const mods = await idbGetAllFromStore(db, SUBGROUP_MODULES_STORE);
+        if (cancelled) return;
+        if (!cats.length) {
+          const def = { id: 'cat-default', name: 'Meine Baugruppen' };
+          await idbReplaceStoreContents(db, SUBGROUP_CATEGORIES_STORE, [def]);
+          cats = [def];
+        }
+        setSubgroupCategories(cats);
+        setSubgroupModules(mods);
+        setSelectedSubgroupCategoryId((prev) => (cats.some((c) => c.id === prev) ? prev : cats[0].id));
+      } catch (e) {
+        console.warn('Fabets: Baugruppen (IndexedDB) laden fehlgeschlagen.', e);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!customPartsIdbReady) return;
+    persistCustomLibraryPartsToIdb(customLibraryParts).catch((e) => {
+      console.warn('Fabets: lokale Props konnten nicht in IndexedDB gespeichert werden.', e);
+    });
+  }, [customLibraryParts, customPartsIdbReady]);
 
   const getClientPoint = (event) => {
     if (!event) return null;
@@ -1044,7 +2202,7 @@ export default function Studio() {
 
     while (iteration < maxIterations) {
       const redVoxels = currentVoxels.filter((v) => {
-        const c = getVoxelStressColor(v, currentVoxels, sceneModels, femSupportType);
+        const c = getVoxelStressColor(v, currentVoxels, sceneModels, femSupportType, pipeRuns);
         return c === '#ef4444' || c === '#991b1b';
       });
 
@@ -1108,7 +2266,7 @@ export default function Studio() {
     const getSeverityScore = (vSet) => {
       let score = 0;
       for (const v of vSet) {
-        const color = getVoxelStressColor(v, vSet, sceneModels, femSupportType);
+        const color = getVoxelStressColor(v, vSet, sceneModels, femSupportType, pipeRuns);
         if (color === '#84cc16') score += 1;
         else if (color === '#eab308') score += 2;
         else if (color === '#f59e0b') score += 5;
@@ -1222,8 +2380,16 @@ export default function Studio() {
     const pointer = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
     raycasterRef.current.setFromCamera(pointer, camera);
     const hitPoint = new THREE.Vector3();
-    const didHit = raycasterRef.current.ray.intersectPlane(dropPlaneRef.current, hitPoint);
+    const floorWorldY = -VOXEL_SIZE / 2 + floorOffset;
+    const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -floorWorldY);
+    const didHit = raycasterRef.current.ray.intersectPlane(floorPlane, hitPoint);
     if (!didHit) return [0, 0, 0];
+    const root = contentRef.current;
+    if (root) {
+      root.updateMatrixWorld(true);
+      root.worldToLocal(hitPoint);
+      return [Number(hitPoint.x.toFixed(4)), 0, Number(hitPoint.z.toFixed(4))];
+    }
     return [Number((hitPoint.x / globalScale).toFixed(4)), 0, Number((hitPoint.z / globalScale).toFixed(4))];
   };
 
@@ -1239,7 +2405,6 @@ export default function Studio() {
     return cleanedFaces;
   };
 
-  const getMirrorPosition = (position) => [-position[0], position[1], position[2]];
   const voxelExistsAt = (pos, excludeVoxels = voxels) => {
     const key = pos.map(n => Number(n.toFixed(4))).join(',');
     return excludeVoxels.some(v => v.position.map(n => Number(n.toFixed(4))).join(',') === key);
@@ -1262,13 +2427,35 @@ export default function Studio() {
   const sanitizeSceneGlbUrl = (rawUrl) => {
     const normalized = String(rawUrl || '').replace(/<[^>]*>/g, ' ').replace(/&amp;/gi, '&').replace(/\s+/g, '').trim();
     if (normalized.startsWith('blob:')) return normalized;
-    if (!normalized.startsWith('https://fabets.builders/')) return null;
     if (normalized.startsWith('https://fabets.builders/glb-proxy.php?url=')) {
       const encoded = normalized.split('?url=')[1] || '';
       try { const decoded = decodeURIComponent(encoded); if (!decoded.startsWith('https://fabets.builders/') || !/\.(glb|gltf)(\?|$)/i.test(decoded)) return null; return normalized; } catch { return null; }
     }
     if (!/\.(glb|gltf)(\?|$)/i.test(normalized)) return null;
-    return normalized;
+    if (normalized.startsWith('https://fabets.builders/')) return normalized;
+    if (typeof window !== 'undefined') {
+      try {
+        const abs = new URL(normalized, window.location.href).href;
+        if (!/\.(glb|gltf)(\?|$)/i.test(abs)) return null;
+        const host = new URL(abs).hostname.replace(/^www\./i, '');
+        const here = window.location.hostname.replace(/^www\./i, '');
+        if (host === here) return abs;
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    try {
+      const u = new URL(normalized);
+      const h = u.hostname.replace(/^www\./i, '');
+      if (wpApiBaseUrl) {
+        const base = new URL(/^https?:\/\//i.test(wpApiBaseUrl) ? wpApiBaseUrl : `https://${wpApiBaseUrl}`);
+        const hb = base.hostname.replace(/^www\./i, '');
+        if (h === hb) return normalized;
+      }
+    } catch (e) {
+      return null;
+    }
+    return null;
   };
 
   useEffect(() => {
@@ -1288,9 +2475,147 @@ export default function Studio() {
   const handleTabChange = (tabId) => {
     setActiveTab(tabId);
     if (tabId === TABS.PROPS) setAppMode(APP_MODES.PROPS);
-    else setAppMode(APP_MODES.STRUCTURE); 
+    else setAppMode(APP_MODES.STRUCTURE);
     setActiveColor(null);
   };
+
+  const subgroupModulesByCategory = useMemo(() => {
+    const m = new Map();
+    for (const mod of subgroupModules) {
+      if (!m.has(mod.categoryId)) m.set(mod.categoryId, []);
+      m.get(mod.categoryId).push(mod);
+    }
+    for (const arr of m.values()) {
+      arr.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'de'));
+    }
+    return m;
+  }, [subgroupModules]);
+
+  const handleAddSubgroupCategory = useCallback(async () => {
+    const name = newSubgroupCategoryName.trim();
+    if (!name) return;
+    const id = THREE.MathUtils.generateUUID();
+    const row = { id, name };
+    try {
+      const next = [...subgroupCategories, row];
+      const db = await openFabetsStudioIdb();
+      await idbReplaceStoreContents(db, SUBGROUP_CATEGORIES_STORE, next);
+      setSubgroupCategories(next);
+      setSelectedSubgroupCategoryId(id);
+      setNewSubgroupCategoryName('');
+    } catch (e) {
+      console.warn(e);
+      alert('Untergruppe konnte nicht gespeichert werden.');
+    }
+  }, [newSubgroupCategoryName, subgroupCategories]);
+
+  const handleDeleteSubgroupCategory = useCallback(async (catId) => {
+    const nextMods = subgroupModules.filter((m) => m.categoryId !== catId);
+    let nextCats = subgroupCategories.filter((c) => c.id !== catId);
+    if (!nextCats.length) nextCats = [{ id: 'cat-default', name: 'Meine Baugruppen' }];
+    try {
+      const db = await openFabetsStudioIdb();
+      await idbReplaceStoreContents(db, SUBGROUP_CATEGORIES_STORE, nextCats);
+      await idbReplaceStoreContents(db, SUBGROUP_MODULES_STORE, nextMods);
+      setSubgroupCategories(nextCats);
+      setSubgroupModules(nextMods);
+      setSelectedSubgroupCategoryId((prev) => (nextCats.some((c) => c.id === prev) ? prev : nextCats[0].id));
+    } catch (e) {
+      console.warn(e);
+      alert('Löschen fehlgeschlagen.');
+    }
+  }, [subgroupCategories, subgroupModules]);
+
+  const handleSaveSelectedAsSubgroupModule = useCallback(async () => {
+    if (!selectedVoxels.length) {
+      alert('Bitte Voxel auswählen: links den Tab „Gruppen“ öffnen und in der Szene Voxel anklicken (Shift = mehrere). Klick auf den leeren Boden löscht die Auswahl.');
+      return;
+    }
+    const catId = selectedSubgroupCategoryId || subgroupCategories[0]?.id;
+    if (!catId) {
+      alert('Bitte zuerst eine Untergruppe anlegen.');
+      return;
+    }
+    const name = newSubgroupModuleName.trim() || `Modul ${new Date().toLocaleString('de-CH')}`;
+    const idSet = new Set(selectedVoxels);
+    const snapVoxels = voxels.filter((v) => idSet.has(v.id)).map((v) => JSON.parse(JSON.stringify(v)));
+    if (!snapVoxels.length) {
+      alert('Keine gültigen Voxel in der Auswahl.');
+      return;
+    }
+    const faces = {};
+    for (const vid of idSet) {
+      const prefix = `${vid}-`;
+      for (const [k, val] of Object.entries(paintedFaces)) {
+        if (k.startsWith(prefix)) faces[k] = JSON.parse(JSON.stringify(val));
+      }
+    }
+    const bbox0 = axisBoundsFromVoxels(voxels, idSet);
+    const bounds = bbox0 ? expandAxisBounds(bbox0, BAUGRUPPE_SCENE_MARGIN) : null;
+    const snapSceneModels = bounds ? collectSceneModelsForBaugruppe(sceneModels, bounds) : [];
+    const snapSceneProps = bounds ? collectScenePropsForBaugruppe(sceneProps, bounds) : [];
+    const snapPipeRuns = bounds ? collectPipeRunsForBaugruppe(pipeRuns, bounds) : [];
+    let snapshotThumb = '';
+    try {
+      const c = domCanvasRef.current;
+      if (c && typeof c.toDataURL === 'function') snapshotThumb = c.toDataURL('image/jpeg', 0.8);
+    } catch (err) { /* ignore */ }
+    const row = {
+      id: THREE.MathUtils.generateUUID(),
+      categoryId: catId,
+      name,
+      createdAt: Date.now(),
+      fullScene: false,
+      thumbnail: snapshotThumb,
+      voxels: snapVoxels,
+      paintedFaces: faces,
+      sceneModels: snapSceneModels,
+      sceneProps: snapSceneProps,
+      pipeRuns: snapPipeRuns,
+    };
+    try {
+      const next = [...subgroupModules, row];
+      const db = await openFabetsStudioIdb();
+      await idbReplaceStoreContents(db, SUBGROUP_MODULES_STORE, next);
+      setSubgroupModules(next);
+      setNewSubgroupModuleName('');
+    } catch (e) {
+      console.warn(e);
+      alert('Speichern fehlgeschlagen.');
+    }
+  }, [selectedVoxels, selectedSubgroupCategoryId, subgroupCategories, subgroupModules, voxels, paintedFaces, newSubgroupModuleName, sceneModels, sceneProps, pipeRuns]);
+
+  const handleInsertSubgroupModule = useCallback((mod) => {
+    if (!mod) return;
+    const hasVoxels = Array.isArray(mod.voxels) && mod.voxels.length > 0;
+    const hasOther =
+      (mod.sceneModels?.length > 0) || (mod.sceneProps?.length > 0) || (mod.pipeRuns?.length > 0);
+    if (!hasVoxels && !hasOther) return;
+    const remapped = remapBaugruppeForInsert({
+      voxels: mod.voxels || [],
+      paintedFaces: mod.paintedFaces || {},
+      sceneModels: mod.sceneModels || [],
+      sceneProps: mod.sceneProps || [],
+      pipeRuns: mod.pipeRuns || [],
+    });
+    setVoxels((prev) => [...prev, ...remapped.voxels]);
+    setPaintedFaces((prev) => ({ ...prev, ...remapped.paintedFaces }));
+    setSceneModels((prev) => [...prev, ...remapped.sceneModels]);
+    setSceneProps((prev) => [...prev, ...remapped.sceneProps]);
+    setPipeRuns((prev) => [...prev, ...remapped.pipeRuns]);
+  }, []);
+
+  const handleDeleteSubgroupModule = useCallback(async (modId) => {
+    const next = subgroupModules.filter((m) => m.id !== modId);
+    try {
+      const db = await openFabetsStudioIdb();
+      await idbReplaceStoreContents(db, SUBGROUP_MODULES_STORE, next);
+      setSubgroupModules(next);
+    } catch (e) {
+      console.warn(e);
+      alert('Löschen fehlgeschlagen.');
+    }
+  }, [subgroupModules]);
 
   const applyCatalogJson = () => {
     try {
@@ -1349,7 +2674,9 @@ export default function Studio() {
       rotationSteps: [0, 0, 0],
       transformIndex: 0,
       color: null,
-      placementMode: 'menu_part'
+      librarySurfaceMaterial: null,
+      placementMode: 'menu_part',
+      partLibrarySourceId: sourceId != null ? String(sourceId) : null,
     };
     setSceneModels((prev) => {
       const next = [...prev, newModel];
@@ -1363,7 +2690,6 @@ export default function Studio() {
     setActiveModelId(newId);
     setPendingPlacementModelId(newId);
     setPartPlacementUi({ active: true, ready: false, snapped: false });
-    setDragModeUi({ visible: true, freeMove: false });
     modelDragStateRef.current = { isDragging: false, modelId: null, pointerId: null };
   }, [voxels]);
 
@@ -1394,6 +2720,90 @@ export default function Studio() {
       return updater(model);
     }));
   };
+
+  const applySwatchColorToSceneProps = useCallback((propId) => {
+    if (activeColor == null) return;
+    const nextColor = activeColor === PAINT_CLEAR ? null : activeColor;
+    setSceneProps((prev) => {
+      const root = prev.find((p) => p.id === propId);
+      if (!root || !Array.isArray(root.position) || root.position.length < 3) {
+        return prev.map((p) => (p.id === propId ? { ...p, color: nextColor } : p));
+      }
+      if (!isMirrorXActive && !isMirrorZActive) {
+        return prev.map((p) => (p.id === propId ? { ...p, color: nextColor } : p));
+      }
+      const keys = new Set(expandSymmetricWorldPositions(root.position, isMirrorXActive, isMirrorZActive).map(posKey4));
+      return prev.map((p) => {
+        if (p.type !== root.type) return p;
+        if (!Array.isArray(p.position) || p.position.length < 3) return p;
+        return keys.has(posKey4(p.position)) ? { ...p, color: nextColor } : p;
+      });
+    });
+  }, [activeColor, isMirrorXActive, isMirrorZActive]);
+
+  const applySwatchColorToSceneModels = useCallback((modelId) => {
+    if (activeColor == null) return;
+    const nextColor = activeColor === PAINT_CLEAR ? null : activeColor;
+    setSceneModels((prev) => {
+      const root = prev.find((m) => m.id === modelId);
+      if (!root || !Array.isArray(root.position) || root.position.length < 3) {
+        return prev.map((m) => (m.id === modelId ? { ...m, color: nextColor, librarySurfaceMaterial: null } : m));
+      }
+      if (!isMirrorXActive && !isMirrorZActive) {
+        return prev.map((m) => (m.id === modelId ? { ...m, color: nextColor, librarySurfaceMaterial: null } : m));
+      }
+      const keys = new Set(expandSymmetricWorldPositions(root.position, isMirrorXActive, isMirrorZActive).map(posKey4));
+      const rootUrl = String(root.url || '');
+      const rootType = root.type;
+      return prev.map((m) => {
+        if (!Array.isArray(m.position) || m.position.length < 3) return m;
+        if (m.type !== rootType) return m;
+        if (rootUrl && String(m.url || '') !== rootUrl) return m;
+        return keys.has(posKey4(m.position)) ? { ...m, color: nextColor, librarySurfaceMaterial: null } : m;
+      });
+    });
+  }, [activeColor, isMirrorXActive, isMirrorZActive]);
+
+  const applySwatchColorToPipeRun = useCallback((pipeId) => {
+    if (activeColor == null) return;
+    const nextColor = activeColor === PAINT_CLEAR ? null : activeColor;
+    setPipeRuns((prev) => {
+      const root = prev.find((r) => r.id === pipeId);
+      if (!root || !Array.isArray(root.a) || root.a.length < 3 || !Array.isArray(root.b) || root.b.length < 3) {
+        return prev.map((r) => (r.id === pipeId ? { ...r, color: nextColor } : r));
+      }
+      if (!isMirrorXActive && !isMirrorZActive) {
+        return prev.map((r) => (r.id === pipeId ? { ...r, color: nextColor } : r));
+      }
+      const transforms = [[false, false]];
+      if (isMirrorXActive) transforms.push([true, false]);
+      if (isMirrorZActive) transforms.push([false, true]);
+      if (isMirrorXActive && isMirrorZActive) transforms.push([true, true]);
+      const matchKeys = new Set();
+      for (const [mx, mz] of transforms) {
+        const pa = mirrorWorldPositionXZ(root.a, mx, mz);
+        const pb = mirrorWorldPositionXZ(root.b, mx, mz);
+        matchKeys.add(`${posKey4(pa)}|${posKey4(pb)}`);
+        matchKeys.add(`${posKey4(pb)}|${posKey4(pa)}`);
+      }
+      return prev.map((r) => {
+        if (!r.a || !r.b || r.a.length < 3 || r.b.length < 3) return r;
+        const k0 = `${posKey4(r.a)}|${posKey4(r.b)}`;
+        const k1 = `${posKey4(r.b)}|${posKey4(r.a)}`;
+        if (matchKeys.has(k0) || matchKeys.has(k1)) return { ...r, color: nextColor };
+        return r;
+      });
+    });
+  }, [activeColor, isMirrorXActive, isMirrorZActive]);
+
+  const handlePipeRunPaintPointer = useCallback(
+    (event, pipeId) => {
+      if (!isPaintMode || activeColor == null) return;
+      if (event?.stopPropagation) event.stopPropagation();
+      applySwatchColorToPipeRun(pipeId);
+    },
+    [isPaintMode, activeColor, applySwatchColorToPipeRun]
+  );
 
   const applyHingeTransformToSlave = useCallback((masterModel, slaveModel) => {
     const link = slaveModel?.hingeLink;
@@ -1565,6 +2975,68 @@ export default function Studio() {
     return localPos;
   };
 
+  /** Gleiche Voxel-Snap-Auswahl wie GLB: optional alle Treffer unter excludeObjectRoot (z. B. gezogenes Teil) ignorieren.
+   *  Nur visible=false reicht in Three r164 nicht — Meshes werden weiter geraycastet. */
+  const pickPrimaryVoxelSnapHit = (contentRoot, raycaster, excludeObjectRoot) => {
+    if (!contentRoot || !raycaster) return null;
+    const allHits = raycaster.intersectObjects([...contentRoot.children], true);
+    const filtered = excludeObjectRoot
+      ? allHits.filter((h) => {
+        for (let n = h.object; n; n = n.parent) {
+          if (n === excludeObjectRoot) return false;
+        }
+        return true;
+      })
+      : allHits;
+    let snapIntersections = filtered.filter((hit) => isSnapTargetHit(hit));
+    const getHitFlags = (hit) => {
+      let node = hit?.object;
+      let sawVoxel = false;
+      let sawSnapSurface = false;
+      while (node) {
+        const data = node.userData || {};
+        if (data.isVoxel) sawVoxel = true;
+        if (data.isSocket || data.isSnapSocket || data.isSnapSurface || data.snapTarget) sawSnapSurface = true;
+        node = node.parent;
+      }
+      return { sawSnapSurface, sawVoxel };
+    };
+    const voxelHits = snapIntersections.filter((hit) => getHitFlags(hit).sawVoxel);
+    snapIntersections = voxelHits;
+
+    if (Array.isArray(voxels) && voxels.length > 0) {
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (const voxel of voxels) {
+        const p = voxel?.position;
+        if (!Array.isArray(p) || p.length < 3) continue;
+        minX = Math.min(minX, p[0]); minY = Math.min(minY, p[1]); minZ = Math.min(minZ, p[2]);
+        maxX = Math.max(maxX, p[0]); maxY = Math.max(maxY, p[1]); maxZ = Math.max(maxZ, p[2]);
+      }
+      if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+        const centerLocal = new THREE.Vector3((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
+        const centerWorld = centerLocal.clone();
+        contentRoot.localToWorld(centerWorld);
+        const sizeX = maxX - minX;
+        const sizeY = maxY - minY;
+        const sizeZ = maxZ - minZ;
+        const maxRadius = Math.max(VOXEL_SIZE * 12 * globalScale, Math.max(sizeX, sizeY, sizeZ) * globalScale * 2.2);
+        const maxRadiusSq = maxRadius * maxRadius;
+        const structureScoped = snapIntersections.filter((hit) => hit.point.distanceToSquared(centerWorld) <= maxRadiusSq);
+        if (structureScoped.length > 0) {
+          const primary = snapIntersections[0];
+          const primaryKept = structureScoped.some((h) => h === primary);
+          if (primaryKept) snapIntersections = structureScoped;
+        }
+      }
+    }
+
+    if (snapIntersections.length === 0 && voxelHits.length > 0) {
+      snapIntersections = voxelHits;
+    }
+    return snapIntersections[0] || null;
+  };
+
   const applySceneModelDrag = (modelId, event) => {
     const camera = activeCameraRef.current;
     const contentRoot = contentRef.current;
@@ -1580,54 +3052,55 @@ export default function Studio() {
     raycasterRef.current.setFromCamera(temp.pointer, camera);
     const currentModel = sceneModelsRef.current.find((model) => model.id === modelId);
     if (!currentModel) return;
-    const isPartPlacement = activeTool === TOOLS.PLACE_PART || currentModel?.placementMode === 'menu_part';
-    const isPendingPlacement = pendingPlacementModelId === modelId;
+    // Nur frisch aus dem Menü (menu_part): Propvoxel-Snap. PLACE_PART-Tool allein gilt NICHT —
+    // sonst werden bereits platzierte Teile falsch behandelt und springen / verlieren Auswahl-Verhalten.
+    const isPartPlacement = currentModel?.placementMode === 'menu_part';
 
     if (currentModel.type === 'TEST_WEIGHT') {
-      const allHits = raycasterRef.current.intersectObjects(contentRoot.children, true);
-      const snapHits = allHits.filter((hit) => isSnapTargetHit(hit));
       const GRID = 0.075;
-      let worldPos = null;
-
-      if (snapHits.length > 0) {
-        const hit = snapHits[0];
-        if (!hit?.face?.normal) return;
-        const normal = hit.face.normal;
+      let weightRoot = null;
+      const idStr = String(modelId);
+      contentRoot.traverse((node) => {
+        const mid = node?.userData?.modelId;
+        if (weightRoot == null && mid != null && String(mid) === idStr) weightRoot = node;
+      });
+      const hit = pickPrimaryVoxelSnapHit(contentRoot, raycasterRef.current, weightRoot);
+      if (hit && getHitWorldNormal(hit, temp.worldNormal, temp.normalMatrix)) {
+        const normal = temp.worldNormal;
         const px = hit.point.x - normal.x * 0.001;
         const py = hit.point.y - normal.y * 0.001;
         const pz = hit.point.z - normal.z * 0.001;
         const voxelCenterX = Math.round(px / GRID) * GRID;
         const voxelCenterY = Math.round(py / GRID) * GRID;
         const voxelCenterZ = Math.round(pz / GRID) * GRID;
-        worldPos = new THREE.Vector3(
+        const worldPos = new THREE.Vector3(
           voxelCenterX + normal.x * (GRID / 2),
           voxelCenterY + normal.y * (GRID / 2),
           voxelCenterZ + normal.z * (GRID / 2)
         );
-      } else {
-        const groundHit = allHits.find((candidate) => candidate?.object?.userData?.isGround);
-        if (groundHit?.point) {
-          worldPos = new THREE.Vector3(
-            Math.round(groundHit.point.x / GRID) * GRID,
-            0,
-            Math.round(groundHit.point.z / GRID) * GRID
-          );
-        } else {
-          const clientPoint = getClientPoint(event);
-          if (!clientPoint) return;
-          const groundPos = getDropPositionOnGround(clientPoint.clientX, clientPoint.clientY);
-          worldPos = new THREE.Vector3(groundPos[0], 0, groundPos[2]);
-        }
+        const localPos = worldPos.clone();
+        contentRoot.updateMatrixWorld(true);
+        contentRoot.worldToLocal(localPos);
+        updateSceneModel(modelId, (model) => ({
+          ...model,
+          position: [
+            Number(localPos.x.toFixed(4)),
+            Number(localPos.y.toFixed(4)),
+            Number(localPos.z.toFixed(4))
+          ]
+        }));
+        setSnapHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+        return;
       }
-      if (!worldPos) return;
-      const localPos = worldPos.clone();
-      contentRoot.worldToLocal(localPos);
+      const clientPoint = getClientPoint(event);
+      if (!clientPoint) return;
+      const groundPos = getDropPositionOnGround(clientPoint.clientX, clientPoint.clientY);
       updateSceneModel(modelId, (model) => ({
         ...model,
         position: [
-          Number(localPos.x.toFixed(4)),
-          Number(localPos.y.toFixed(4)),
-          Number(localPos.z.toFixed(4))
+          Number(groundPos[0].toFixed(4)),
+          Number(groundPos[1].toFixed(4)),
+          Number(groundPos[2].toFixed(4))
         ]
       }));
       setSnapHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev));
@@ -1636,100 +3109,21 @@ export default function Studio() {
 
     let activeObj = null;
     contentRoot.traverse((node) => {
-      if (!activeObj && node?.userData?.modelId === modelId) activeObj = node;
+      const mid = node?.userData?.modelId;
+      if (!activeObj && mid != null && String(mid) === String(modelId)) activeObj = node;
     });
     if (isPartPlacement) {
       setPartPlacementUi((prev) => (prev.ready === !!activeObj ? prev : { ...prev, active: true, ready: !!activeObj }));
     }
-    if (activeObj) activeObj.visible = false;
 
-    let snapIntersections = [];
-    try {
-      snapIntersections = raycasterRef.current.intersectObjects(contentRoot.children, true).filter((hit) => isSnapTargetHit(hit));
-    } finally {
-      if (activeObj) activeObj.visible = true;
-    }
-
-    // Stabiler Basis-Modus fuer Bedienbarkeit:
-    // Props snappen auf Voxel-Hitflaechen (grosse Trefferflaeche),
-    // statt auf extrem kleine Socket-Geometrien.
-    if (isPartPlacement) {
-      const getHitFlags = (hit) => {
-        let node = hit?.object;
-        let sawVoxel = false;
-        let sawSnapSurface = false;
-        while (node) {
-          const data = node.userData || {};
-          if (data.isVoxel) sawVoxel = true;
-          if (data.isSocket || data.isSnapSocket || data.isSnapSurface || data.snapTarget) sawSnapSurface = true;
-          node = node.parent;
-        }
-        return { sawSnapSurface, sawVoxel };
-      };
-
-      // Nur Treffer auf der Voxel-Struktur zulassen.
-      const voxelHits = snapIntersections.filter((hit) => {
-        const flags = getHitFlags(hit);
-        return flags.sawVoxel;
-      });
-      snapIntersections = voxelHits;
-
-      // Anti-Ausreisser: nur anhand echter Voxel-AABB, damit Props nicht als
-      // "Struktur" mitzaehlen und das Zentrum verschieben.
-      if (Array.isArray(voxels) && voxels.length > 0) {
-        let minX = Infinity, minY = Infinity, minZ = Infinity;
-        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-        for (const voxel of voxels) {
-          const p = voxel?.position;
-          if (!Array.isArray(p) || p.length < 3) continue;
-          minX = Math.min(minX, p[0]); minY = Math.min(minY, p[1]); minZ = Math.min(minZ, p[2]);
-          maxX = Math.max(maxX, p[0]); maxY = Math.max(maxY, p[1]); maxZ = Math.max(maxZ, p[2]);
-        }
-        if (Number.isFinite(minX) && Number.isFinite(maxX)) {
-          const centerLocal = new THREE.Vector3((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
-          const centerWorld = centerLocal.clone();
-          contentRoot.localToWorld(centerWorld);
-          const sizeX = maxX - minX;
-          const sizeY = maxY - minY;
-          const sizeZ = maxZ - minZ;
-          const maxRadius = Math.max(VOXEL_SIZE * 12, Math.max(sizeX, sizeY, sizeZ) * globalScale * 2.2);
-          const maxRadiusSq = maxRadius * maxRadius;
-          const structureScoped = snapIntersections.filter((hit) => hit.point.distanceToSquared(centerWorld) <= maxRadiusSq);
-          if (structureScoped.length > 0) snapIntersections = structureScoped;
-        }
-      }
-
-      // Wichtig: Trefferreihenfolge des Raycasters beibehalten.
-      // Das manuelle Umsortieren zum "naechsten zum aktuellen Prop" kann dazu fuehren,
-      // dass das Prop am bisherigen Voxel "kleben bleibt" und sich nicht auf neue
-      // Andockflaechen verschieben laesst.
-
-      // Kein Distanzfilter zum aktuellen Prop:
-      // Beim Umsetzen auf neue Andockflaechen darf der Treffer nicht
-      // kuenstlich auf die alte Position "eingefroren" werden.
-
-      if (snapIntersections.length === 0 && voxelHits.length > 0) {
-        snapIntersections = voxelHits;
-      }
-    }
-
-    // FIX: Nur manuelle Raycasts nutzen, da das Bauteil hierbei korrekt unsichtbar gemacht wird!
-    const hit = snapIntersections[0];
+    const hit = pickPrimaryVoxelSnapHit(contentRoot, raycasterRef.current, activeObj);
 
     if (!hit) {
       setSnapHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       if (isPartPlacement) {
-        // Propvoxel-Modus: ohne Voxel-Hit keine Positionsaenderung.
         setPartPlacementUi((prev) => ({ ...prev, active: true, snapped: false }));
-        return;
       }
-      temp.worldPosition.copy(raycasterRef.current.ray.origin);
-      temp.worldPosition.addScaledVector(raycasterRef.current.ray.direction, 1.5);
-      temp.localPosition.copy(temp.worldPosition);
-      contentRoot.worldToLocal(temp.localPosition);
-      if (!isNaN(temp.localPosition.x) && !isNaN(temp.localPosition.y)) {
-        updateSceneModel(modelId, (model) => ({ ...model, position: [temp.localPosition.x, temp.localPosition.y, temp.localPosition.z] }));
-      }
+      // Kein Fallback-Teleport mehr (ray.origin + 1.5m): platzierte GLBs sonst "springen weg".
       return;
     }
 
@@ -1763,6 +3157,7 @@ export default function Studio() {
       // Voxelzentrum zum Hitpunkt in lokalen Koordinaten bestimmen.
       if (!hitVoxel && Array.isArray(voxels) && voxels.length > 0) {
         const hitLocal = hit.point.clone();
+        contentRoot.updateMatrixWorld(true);
         contentRoot.worldToLocal(hitLocal);
         let bestVoxel = null;
         let bestDistSq = Infinity;
@@ -1792,7 +3187,16 @@ export default function Studio() {
         } else {
           voxelObject.getWorldPosition(temp.voxelCenterWorld);
         }
-        setAxisNormalFromWorldHit(hit.point, temp.voxelCenterWorld, temp.worldNormal);
+        // Normale vom Raycast-Treffer nutzen (getHitWorldNormal oben), nicht (hitPoint - voxelCenter):
+        // Letzteres waehlt die falsche Achse bei gedrehten Voxeln / grossen Snap-Meshes → Prop "springt".
+        {
+          const ax = Math.abs(temp.worldNormal.x);
+          const ay = Math.abs(temp.worldNormal.y);
+          const az = Math.abs(temp.worldNormal.z);
+          if (ax >= ay && ax >= az) temp.worldNormal.set(Math.sign(temp.worldNormal.x) || 1, 0, 0);
+          else if (az >= ax && az >= ay) temp.worldNormal.set(0, 0, Math.sign(temp.worldNormal.z) || 1);
+          else temp.worldNormal.set(0, Math.sign(temp.worldNormal.y) || 1, 0);
+        }
         temp.worldPosition.copy(temp.voxelCenterWorld);
         // Propvoxel (gleiches Volumen wie Strukturvoxel):
         // Zentrum liegt eine ganze Voxelgroesse vom Voxelzentrum entfernt.
@@ -1854,6 +3258,7 @@ export default function Studio() {
     }
 
     temp.localPosition.copy(temp.worldPosition);
+    contentRoot.updateMatrixWorld(true);
     contentRoot.worldToLocal(temp.localPosition);
 
     const tIndex = currentModel?.transformIndex || 0;
@@ -1938,71 +3343,79 @@ export default function Studio() {
     const temp = tempSnapVectorsRef.current;
     temp.pointer.set(pointer.x, pointer.y);
     raycasterRef.current.setFromCamera(temp.pointer, camera);
-    const allIntersections = raycasterRef.current.intersectObjects(contentRoot.children, true);
-    const snapIntersections = allIntersections.filter((hit) => isSnapTargetHit(hit));
-    const hit = snapIntersections[0];
+    const hit = pickPrimaryVoxelSnapHit(contentRoot, raycasterRef.current, null);
     const GRID = 0.075;
     let finalPos = null;
+    let hadStructureHit = false;
 
-    if (hit) {
-      if (!getHitWorldNormal(hit, temp.worldNormal, temp.normalMatrix)) return;
-      const normal = hit.face.normal;
-
-      // Wir gehen minimal in den Voxel hinein, um die korrekte Grid-Zelle stabil zu treffen.
-      const px = hit.point.x - normal.x * 0.001;
-      const py = hit.point.y - normal.y * 0.001;
-      const pz = hit.point.z - normal.z * 0.001;
-
+    if (hit && getHitWorldNormal(hit, temp.worldNormal, temp.normalMatrix)) {
+      hadStructureHit = true;
+      const n = temp.worldNormal;
+      const px = hit.point.x - n.x * 0.001;
+      const py = hit.point.y - n.y * 0.001;
+      const pz = hit.point.z - n.z * 0.001;
       const voxelCenterX = Math.round(px / GRID) * GRID;
       const voxelCenterY = Math.round(py / GRID) * GRID;
       const voxelCenterZ = Math.round(pz / GRID) * GRID;
-
       finalPos = [
-        voxelCenterX + normal.x * (GRID / 2),
-        voxelCenterY + normal.y * (GRID / 2),
-        voxelCenterZ + normal.z * (GRID / 2)
+        voxelCenterX + n.x * (GRID / 2),
+        voxelCenterY + n.y * (GRID / 2),
+        voxelCenterZ + n.z * (GRID / 2)
       ];
     } else {
-      // Fallback: auch ohne Snap-Hit auf dem Boden platzieren.
-      const groundHit = allIntersections.find((candidate) => candidate?.object?.userData?.isGround);
-      if (groundHit?.point) {
-        finalPos = [
-          Number((Math.round(groundHit.point.x / GRID) * GRID).toFixed(4)),
-          0,
-          Number((Math.round(groundHit.point.z / GRID) * GRID).toFixed(4))
-        ];
-      } else if (event?.clientX != null && event?.clientY != null) {
-        const groundPos = getDropPositionOnGround(event.clientX, event.clientY);
-        finalPos = [groundPos[0], 0, groundPos[2]];
+      const client = getClientPoint(event);
+      if (client) {
+        const groundPos = getDropPositionOnGround(client.clientX, client.clientY);
+        finalPos = [groundPos[0], groundPos[1], groundPos[2]];
       }
     }
     if (!finalPos) return;
 
-    temp.worldPosition.set(finalPos[0], finalPos[1], finalPos[2]);
-
-    temp.localPosition.copy(temp.worldPosition);
-    contentRoot.worldToLocal(temp.localPosition);
-
-    const newWeightId = THREE.MathUtils.generateUUID();
-    setSceneModels((prev) => [...prev, {
-      id: newWeightId,
-      type: 'TEST_WEIGHT',
-      position: [Number(temp.localPosition.x.toFixed(4)), Number(temp.localPosition.y.toFixed(4)), Number(temp.localPosition.z.toFixed(4))],
-      rotation: [0, 0, 0],
-      quaternion: [0, 0, 0, 1],
-      transformIndex: 0,
-      weightValue: 100,
-      color: null
-    }]);
-    setSelectedWeightId(newWeightId);
-    selectedSceneModelIdRef.current = newWeightId;
-    setSelectedSceneModelId(newWeightId);
+    let localPos;
+    if (hadStructureHit) {
+      temp.worldPosition.set(finalPos[0], finalPos[1], finalPos[2]);
+      temp.localPosition.copy(temp.worldPosition);
+      contentRoot.updateMatrixWorld(true);
+      contentRoot.worldToLocal(temp.localPosition);
+      localPos = [
+        Number(temp.localPosition.x.toFixed(4)),
+        Number(temp.localPosition.y.toFixed(4)),
+        Number(temp.localPosition.z.toFixed(4)),
+      ];
+    } else {
+      localPos = [
+        Number(finalPos[0].toFixed(4)),
+        Number(finalPos[1].toFixed(4)),
+        Number(finalPos[2].toFixed(4)),
+      ];
+    }
+    const symLocals = expandSymmetricWorldPositions(localPos, isMirrorXActive, isMirrorZActive);
+    const newIds = symLocals.map(() => THREE.MathUtils.generateUUID());
+    setSceneModels((prev) => [
+      ...prev,
+      ...symLocals.map((position, i) => ({
+        id: newIds[i],
+        type: 'TEST_WEIGHT',
+        position,
+        rotation: [0, 0, 0],
+        quaternion: [0, 0, 0, 1],
+        transformIndex: 0,
+        weightValue: 100,
+        color: null,
+      })),
+    ]);
+    setSelectedWeightId(newIds[0]);
+    selectedSceneModelIdRef.current = newIds[0];
+    setSelectedSceneModelId(newIds[0]);
   };
 
   const rotateSceneModel = (modelId, direction = 1, axis = 'y') => {
     if (!modelId) return;
     setSceneModels((prev) => prev.map((model) => {
       if (model.id !== modelId) return model;
+      if (model?.type === 'TEST_WEIGHT') {
+        return { ...model, transformIndex: ((model.transformIndex || 0) + direction + 24) % 24 };
+      }
       if (model?.placementMode === 'menu_part') {
         const steps = Array.isArray(model.rotationSteps) ? model.rotationSteps : [0, 0, 0];
         const axisIndex = axis === 'x' ? 0 : (axis === 'z' ? 2 : 1);
@@ -2023,17 +3436,21 @@ export default function Studio() {
           transformIndex: ((model.transformIndex || 0) + direction + 24) % 24
         };
       }
-      return { ...model, transformIndex: ((model.transformIndex || 0) + direction + 24) % 24 };
+      // Platzierte GLBs: SceneModelInstance nutzt `quaternion` — nur transformIndex zu aendern
+      // liess Räder/Tasten-Drehung nach Versetzen "einfrieren".
+      const ax = axis === 'x' ? new THREE.Vector3(1, 0, 0) : axis === 'z' ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+      const delta = new THREE.Quaternion().setFromAxisAngle(ax, direction * (Math.PI / 2));
+      const qArr = Array.isArray(model.quaternion) ? model.quaternion : [0, 0, 0, 1];
+      const q = new THREE.Quaternion(qArr[0], qArr[1], qArr[2], qArr[3]);
+      if (!Number.isFinite(q.w) || q.lengthSq() < 1e-10) q.identity();
+      q.normalize();
+      q.premultiply(delta);
+      return {
+        ...model,
+        quaternion: [q.x, q.y, q.z, q.w],
+        transformIndex: ((model.transformIndex || 0) + direction + 24) % 24
+      };
     }));
-  };
-
-  const nudgeSceneModelRotation = (direction = 1, axis = 'y') => {
-    const modelId = modelDragStateRef.current.modelId || activeModelId || selectedSceneModelIdRef.current;
-    if (!modelId) return;
-    rotateSceneModel(modelId, direction, axis);
-    if (lastPointerClientRef.current) {
-      requestAnimationFrame(() => applySceneModelDrag(modelId, { ...lastPointerClientRef.current, intersections: [] }));
-    }
   };
 
   const handleSceneModelWheel = (event) => {
@@ -2053,23 +3470,112 @@ export default function Studio() {
     const finalUrl = sanitizeDropGlbUrl(event.dataTransfer.getData('text/plain'));
     if (!finalUrl) return;
     const dropPosition = getDropPositionOnGround(event.clientX, event.clientY);
-    setSceneModels((prev) => [...prev, {
-      id: Date.now() + Math.random(),
-      url: finalUrl,
-      position: dropPosition,
-      quaternion: [0, 0, 0, 1],
-      rotationSteps: [0, 0, 0],
-      transformIndex: 0,
-      color: null
-    }]);
+    const symPos = expandSymmetricWorldPositions(dropPosition, isMirrorXActive, isMirrorZActive);
+    setSceneModels((prev) => [
+      ...prev,
+      ...symPos.map((position) => ({
+        id: THREE.MathUtils.generateUUID(),
+        url: finalUrl,
+        position,
+        quaternion: [0, 0, 0, 1],
+        rotationSteps: [0, 0, 0],
+        transformIndex: 0,
+        color: null,
+      })),
+    ]);
   };
+
+  const commitMirroredMenuPartClones = useCallback((modelId) => {
+    if (modelId == null) return;
+    if (!isMirrorXActive && !isMirrorZActive) {
+      setSceneModels((prev) =>
+        prev.map((m) => (m.id === modelId && m.placementMode === 'menu_part' ? { ...m, placementMode: undefined } : m))
+      );
+      return;
+    }
+    setSceneModels((prev) => {
+      const model = prev.find((m) => m.id === modelId);
+      if (!model || model.placementMode !== 'menu_part') return prev;
+      const pos = model.position;
+      const quat = Array.isArray(model.quaternion) ? model.quaternion : [0, 0, 0, 1];
+      const extras = [];
+      for (const [mx, mz] of mirrorPaintTransformPairs(isMirrorXActive, isMirrorZActive)) {
+        const newPos = mirrorWorldPositionXZ(pos, mx, mz);
+        if (posKey4(newPos) === posKey4(pos)) continue;
+        extras.push({
+          id: THREE.MathUtils.generateUUID(),
+          url: model.url,
+          position: newPos.map((n) => Number(Number(n).toFixed(4))),
+          quaternion: mirrorQuaternionXZ(quat, mx, mz),
+          rotationSteps: Array.isArray(model.rotationSteps) ? [...model.rotationSteps] : [0, 0, 0],
+          transformIndex: model.transformIndex ?? 0,
+          color: model.color ?? null,
+          librarySurfaceMaterial: model.librarySurfaceMaterial ?? null,
+          partLibrarySourceId: model.partLibrarySourceId != null ? String(model.partLibrarySourceId) : null,
+        });
+      }
+      return prev.map((m) => (m.id === modelId ? { ...m, placementMode: undefined } : m)).concat(extras);
+    });
+  }, [isMirrorXActive, isMirrorZActive]);
+
+  const handlePipeRunLibraryPartPick = useCallback((modelId) => {
+    setPipeRunPropPick((prev) => {
+      const m = sceneModels.find((x) => x.id === modelId);
+      if (!isPipeEligibleLibrarySceneModel(m)) return prev;
+      const idKey = String(modelId);
+      if (prev.a == null) return { a: idKey, b: null };
+      if (prev.b == null) {
+        if (prev.a === idKey) return { a: null, b: null };
+        return { a: prev.a, b: idKey };
+      }
+      return { a: idKey, b: null };
+    });
+  }, [sceneModels]);
+
+  const commitPipeRunBetweenLibraryParts = useCallback(() => {
+    const ca = pipeRunPropPick.a ? resolveLibraryPartSceneModelCenter(pipeRunPropPick.a, sceneModels) : null;
+    const cb = pipeRunPropPick.b ? resolveLibraryPartSceneModelCenter(pipeRunPropPick.b, sceneModels) : null;
+    if (!ca || !cb) return;
+    if (posKey4(ca) === posKey4(cb)) {
+      setPipeRunPropPick({ a: null, b: null });
+      return;
+    }
+    const segLen = Math.hypot(
+      ca[0] - cb[0],
+      ca[1] - cb[1],
+      ca[2] - cb[2]
+    );
+    if (segLen < GRID * 0.05) {
+      setPipeRunPropPick({ a: null, b: null });
+      return;
+    }
+    setPipeRuns((prev) => [
+      ...prev,
+      {
+        id: THREE.MathUtils.generateUUID(),
+        a: [...ca],
+        b: [...cb],
+        radius: PIPE_ONE_INCH_RADIUS_M,
+      },
+    ]);
+    setPipeRunPropPick({ a: null, b: null });
+  }, [pipeRunPropPick.a, pipeRunPropPick.b, sceneModels]);
+
+  const clearPipeRunPropSelection = useCallback(() => setPipeRunPropPick({ a: null, b: null }), []);
 
   const handleGroundClick = (e) => {
     if (e?.nativeEvent?.cancelBubble) return;
     if (pendingPlacementModelId != null && activeTool === TOOLS.PLACE_PART) {
+      // Erst den aktuellen Klick als Platzier-Snap auswerten, dann Placement abschließen.
+      // So landet auch das erste frisch gewählte Prop direkt an der angeklickten Stelle
+      // statt an der initialen Spawn-Position.
+      const mid = pendingPlacementModelId;
+      applySceneModelDrag(mid, e);
+      commitMirroredMenuPartClones(mid);
       setPendingPlacementModelId(null);
       setActiveModelId(null);
-      setDragModeUi({ visible: false, freeMove: false });
+      modelDragStateRef.current = { isDragging: false, modelId: null, pointerId: null };
+      partDragActivationRef.current = { armed: false, startX: 0, startY: 0 };
       setPartPlacementUi({ active: false, ready: false, snapped: false });
       if (e?.stopPropagation) e.stopPropagation();
       return;
@@ -2079,7 +3585,7 @@ export default function Studio() {
         releaseSceneModelDrag(e);
       } else {
         modelDragStateRef.current.isDragging = false; modelDragStateRef.current.pointerId = null;
-        setDragModeUi({ visible: false, freeMove: false }); setActiveModelId(null);
+        setActiveModelId(null);
       }
       if (e?.stopPropagation) e.stopPropagation(); return;
     }
@@ -2089,29 +3595,76 @@ export default function Studio() {
       createWeightModelFromPointerEvent(e);
       return;
     }
-    const x = Number((e.point.x / globalScale).toFixed(4));
-    const z = Number((e.point.z / globalScale).toFixed(4));
+    const root = contentRef.current;
+    let x;
+    let z;
+    if (root) {
+      root.updateMatrixWorld(true);
+      const v = e.point.clone();
+      root.worldToLocal(v);
+      x = Number(v.x.toFixed(4));
+      z = Number(v.z.toFixed(4));
+    } else {
+      x = Number((e.point.x / globalScale).toFixed(4));
+      z = Number((e.point.z / globalScale).toFixed(4));
+    }
     if (isPropsMode && activeTab === TABS.PROPS && [TOOLS.PLACE_MANNNIKIN, TOOLS.PLACE_TRIPOD, TOOLS.PLACE_PALLET].includes(activeTool)) {
-      setSceneProps([...sceneProps, { id: Date.now(), type: activeTool, position: [x, 0, z], color: null }]); return;
+      /** Zweiter Klick einer Doppelklick-Sequenz nicht als zweite Platzierung werten (v. a. bei Doppelklick-Bestätigung). */
+      if ((e.nativeEvent && e.nativeEvent.detail === 2) || e.detail === 2) return;
+      const basePos = [x, 0, z];
+      const positions = expandSymmetricWorldPositions(basePos, isMirrorXActive, isMirrorZActive);
+      setSceneProps((prev) => [
+        ...prev,
+        ...positions.map((position) => ({
+          id: THREE.MathUtils.generateUUID(),
+          type: activeTool,
+          position,
+          color: null,
+        })),
+      ]);
+      return;
+    }
+    if (activeTab === TABS.GROUPS) {
+      setSelectedVoxels([]);
+      return;
     }
     if (!isStructureMode && !isVoxelBuildContext) return;
-    if (activeTool === TOOLS.MOVE && activeTab === TABS.PROPS) { setSelectedVoxels([]); }
   };
 
+  /** Nach Rotation (Cursortasten): Doppelklick auf den Boden bestätigt die Pose, Menü-Vorschaurahmen (cyan) verschwindet. */
+  const handleGroundDoubleClick = useCallback(
+    (e) => {
+      if (!isPropsMode) return;
+      if (e?.stopPropagation) e.stopPropagation();
+      if (modelDragStateRef.current.isDragging) return;
+      const sid = selectedSceneModelIdRef.current;
+      if (!sid) return;
+      setSourceMenuId(null);
+      selectedSceneModelIdRef.current = null;
+      setSelectedSceneModelId(null);
+      setActiveModelId(null);
+      setPendingPlacementModelId(null);
+      setPartPlacementUi({ active: false, ready: false, snapped: false });
+      setSnapHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+    },
+    [isPropsMode],
+  );
+
   const handleSceneModelPointerDown = (modelId, event) => {
-    if (!isPropsMode) return; if (!event?.object?.isMesh) return; event.stopPropagation();
+    if (!isPropsMode) return;
+    if (activeTool === TOOLS.PIPE_RUN) return;
+    if (!event?.object?.isMesh) return; event.stopPropagation();
     lastMousePosRef.current = { x: event.clientX, y: event.clientY }; lastPointerClientRef.current = { clientX: event.clientX, clientY: event.clientY, shiftKey: !!event.shiftKey };
     const model = sceneModelsRef.current.find((m) => m.id === modelId);
-    const isPartPlacement = model?.placementMode === 'menu_part' || activeTool === TOOLS.PLACE_PART;
-    if (model?.placementMode === 'menu_part') setActiveTool(TOOLS.PLACE_PART);
+    const isMenuPartModel = model?.placementMode === 'menu_part';
+    if (isMenuPartModel) setActiveTool(TOOLS.PLACE_PART);
     // Robuster Platziermodus: nicht auf Pointer-Capture verlassen.
     // Dadurch bleibt Drag/Folgen auch bei schwierigen Mesh-Hits stabil.
     setActiveModelId(modelId); modelDragStateRef.current = { isDragging: true, modelId, pointerId: null };
-    partDragActivationRef.current = { armed: !!isPartPlacement, startX: event.clientX, startY: event.clientY };
+    partDragActivationRef.current = { armed: isMenuPartModel, startX: event.clientX, startY: event.clientY };
     selectedSceneModelIdRef.current = modelId;
     setSelectedSceneModelId(modelId);
-    setDragModeUi({ visible: true, freeMove: !!event.shiftKey });
-    if (activeTool === TOOLS.PLACE_PART) {
+    if (isMenuPartModel) {
       setPartPlacementUi((prev) => ({ ...prev, active: true }));
     }
     // WICHTIG: Beim reinen Anklicken NICHT sofort neu positionieren.
@@ -2133,9 +3686,16 @@ export default function Studio() {
     
     modelDragStateRef.current = { isDragging: false, modelId: null, pointerId: null };
     partDragActivationRef.current = { armed: false, startX: 0, startY: 0 };
-    setActiveModelId(null); 
-    setPendingPlacementModelId(null);
-    setDragModeUi({ visible: false, freeMove: false }); 
+    setActiveModelId(null);
+    const releasedId = dragState.modelId;
+    if (releasedId == null) {
+      setPendingPlacementModelId(null);
+    } else {
+      const releasedModel = sceneModelsRef.current.find((m) => m.id === releasedId);
+      if (!releasedModel || releasedModel.placementMode !== 'menu_part') {
+        setPendingPlacementModelId(null);
+      }
+    }
     setSnapHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev));
     setPartPlacementUi({ active: false, ready: false, snapped: false });
     
@@ -2167,15 +3727,105 @@ export default function Studio() {
     return [0, 1, 0];
   };
 
+  /** Ohne vorherigen Hover (Touch): Vorschau-Zelle wie in handlePointerMove, inkl. World→Local für Hitbox-Treffer. */
+  const getBuildPreviewFromPointerEvent = (event) => {
+    const GRID = 0.075;
+    if (!event?.object) return null;
+    const onVoxelFace =
+      event.eventObject?.userData?.isVoxel &&
+      (event.object?.userData?.isHitbox || event.object?.userData?.isVoxel);
+    if (onVoxelFace) {
+      const n = getNormalFromHit(event);
+      let lx;
+      let ly;
+      let lz;
+      if (event.eventObject && typeof event.eventObject.getWorldPosition === 'function') {
+        const wp = new THREE.Vector3();
+        event.eventObject.getWorldPosition(wp);
+        if (contentRef.current) {
+          const lp = contentRef.current.worldToLocal(wp.clone());
+          lx = lp.x;
+          ly = lp.y;
+          lz = lp.z;
+        } else {
+          lx = wp.x;
+          ly = wp.y;
+          lz = wp.z;
+        }
+      } else {
+        const hp = event.eventObject.position;
+        lx = hp.x;
+        ly = hp.y;
+        lz = hp.z;
+      }
+      const targetX = snapToGrid(lx + n[0] * GRID);
+      const targetY = Math.max(0, snapToGrid(ly + n[1] * GRID));
+      const targetZ = snapToGrid(lz + n[2] * GRID);
+      return [targetX, targetY, targetZ];
+    }
+    if (event.object.userData?.isGround && event.point) {
+      const root = contentRef.current;
+      let px = event.point.x;
+      let pz = event.point.z;
+      if (root) {
+        const v = event.point.clone();
+        root.worldToLocal(v);
+        px = v.x;
+        pz = v.z;
+      }
+      const targetX = Math.round(px / GRID) * GRID;
+      const targetZ = Math.round(pz / GRID) * GRID;
+      return [targetX, 0, targetZ];
+    }
+    return null;
+  };
+
   const handleSceneModelPointerUp = (modelId, event) => {
     const dragState = modelDragStateRef.current; if (!dragState.isDragging || dragState.modelId !== modelId) return;
     releaseSceneModelDrag(event);
   };
 
   const handlePointerDown = (event) => {
-    const isBuildTabActive = activeTab === 'build' || (activeTab === TABS.PROPS && activeTool === TOOLS.BUILD);
-    if (event.button !== 0 || !isBuildTabActive) return;
-    
+    /** Touch/Stift: oft `button === -1`; Maus: linker Knopf `0`. */
+    const isPrimary =
+      event.pointerType === 'touch' ||
+      event.pointerType === 'pen' ||
+      event.button === 0;
+    if (!isPrimary) return;
+
+    const pipeRunIdHit = event.object?.userData?.pipeRunId;
+    if (pipeRunIdHit != null && isPaintMode && activeColor !== null) {
+      event.stopPropagation();
+      applySwatchColorToPipeRun(pipeRunIdHit);
+      return;
+    }
+
+    const hitVoxelId = event.object?.userData?.voxelId;
+    const isVoxelHitbox = !!(event.object?.userData?.isHitbox && event.object?.userData?.isVoxel && hitVoxelId);
+
+    // Malen, Materialflächen, Move/Gewicht, Teil-Platzierung: sofort abfangen — sonst fangen Touch-OrbitControls die Geste ab (kein zuverlässiger click).
+    if (isVoxelHitbox) {
+      const paintOrMaterialFace =
+        (isPaintMode && activeColor !== null) ||
+        (activeTab === TABS.MATERIALS && isStructureMode);
+      const propsVoxelTools =
+        activeTab === TABS.PROPS &&
+        [TOOLS.PLACE_WEIGHT].includes(activeTool);
+      const partPlaceOnVoxel =
+        activeTool === TOOLS.PLACE_PART &&
+        (pendingPlacementModelId != null || activeModelId != null || modelDragStateRef.current.isDragging);
+
+      if (paintOrMaterialFace || propsVoxelTools || partPlaceOnVoxel) {
+        event.stopPropagation();
+        const v = voxels.find((x) => x.id === hitVoxelId);
+        if (v) handleVoxelClick(event, hitVoxelId, v.position);
+        return;
+      }
+    }
+
+    const isBuildTabActive = activeTab === TABS.PROPS && activeTool === TOOLS.BUILD;
+    if (!isBuildTabActive) return;
+
     // WICHTIG: Kamera nur blockieren, wenn wir ein BAU-Objekt treffen!
     const isBuildHit = (event.object && (event.object.userData.isVoxel || event.object.userData.isGround)) ||
       (event.eventObject && event.eventObject.userData && event.eventObject.userData.isVoxel);
@@ -2187,12 +3837,15 @@ export default function Studio() {
             normal = getNormalFromHit(event);
         }
 
-        if (previewVoxel) {
+        const startPreview = previewVoxel || getBuildPreviewFromPointerEvent(event);
+        if (startPreview) {
             setIsDrawing(true);
-            setStartPos(previewVoxel);
+            setStartPos(startPreview);
             setExtrudeNormal(normal);
-            setTempVoxels([previewVoxel]);
-            setStartPixels([event.clientX, event.clientY]);
+            setTempVoxels([startPreview]);
+            setPreviewVoxel(startPreview);
+            const startClient = getClientPoint(event);
+            if (startClient) setStartPixels([startClient.clientX, startClient.clientY]);
 
             // Sanfte Leine anlegen, damit schnelles Ziehen nicht abbricht
             if (event.target && typeof event.target.setPointerCapture === 'function') {
@@ -2206,20 +3859,12 @@ export default function Studio() {
     const GRID = 0.075;
 
     if (!isDrawing) {
-        // --- ZUSTAND 1: HOVER ---
-        if (event.object && event.eventObject && event.eventObject.userData.isVoxel) {
+        if (activeTab === TABS.PROPS && activeTool === TOOLS.BUILD) {
+          const pv = getBuildPreviewFromPointerEvent(event);
+          if (pv) {
             event.stopPropagation();
-            const n = getNormalFromHit(event);
-            const hitPos = event.eventObject.position; // local coords of voxel (in contentRef space)
-            const targetX = snapToGrid(hitPos.x + n[0] * GRID);
-            const targetY = Math.max(0, snapToGrid(hitPos.y + n[1] * GRID));
-            const targetZ = snapToGrid(hitPos.z + n[2] * GRID);
-            setPreviewVoxel([targetX, targetY, targetZ]);
-        } else if (event.object && event.object.userData && event.object.userData.isGround) {
-            event.stopPropagation();
-            const targetX = Math.round(event.point.x / GRID) * GRID;
-            const targetZ = Math.round(event.point.z / GRID) * GRID;
-            setPreviewVoxel([targetX, 0, targetZ]);
+            setPreviewVoxel(pv);
+          }
         }
         return;
     }
@@ -2229,8 +3874,10 @@ export default function Studio() {
     if (!startPixels || !extrudeNormal || !startPos) return;
 
     const PIXELS_PER_VOXEL = 30;
-    const deltaX = event.clientX - startPixels[0];
-    const deltaY = event.clientY - startPixels[1]; // Positiv = Maus nach unten
+    const moveClient = getClientPoint(event);
+    if (!moveClient) return;
+    const deltaX = moveClient.clientX - startPixels[0];
+    const deltaY = moveClient.clientY - startPixels[1]; // Positiv = Maus / Finger nach unten
 
     let dragAmount = 0;
 
@@ -2298,15 +3945,17 @@ export default function Studio() {
           const occupied = new Set(prev.map((v) => toGridKey(v.position)));
           const uniqueNew = [];
           for (const pos of tempVoxels) {
-            const key = toGridKey(pos);
-            if (occupied.has(key)) continue;
-            occupied.add(key);
-            uniqueNew.push({
-              id: THREE.MathUtils.generateUUID(),
-              position: pos,
-              color: CHROME_COLOR,
-              material: selectedMaterial || 'standard'
-            });
+            for (const p of expandSymmetricWorldPositions(pos, isMirrorXActive, isMirrorZActive)) {
+              const key = toGridKey(p);
+              if (occupied.has(key)) continue;
+              occupied.add(key);
+              uniqueNew.push({
+                id: THREE.MathUtils.generateUUID(),
+                position: p,
+                color: CHROME_COLOR,
+                material: selectedMaterial || 'standard'
+              });
+            }
           }
           return uniqueNew.length ? [...prev, ...uniqueNew] : prev;
         });
@@ -2452,7 +4101,11 @@ export default function Studio() {
     if (file.size > 50 * 1024 * 1024) { alert(`Datei zu groß.`); return; }
     try {
       const url = URL.createObjectURL(file); if (!url) throw new Error('URL error');
-      setUserFile(file); setUserModelUrl(url); setGlbUploadMode(true);
+      setUserModelUrl((prev) => { if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev); return url; });
+      setUserModelThumbUrl((prev) => { if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev); return null; });
+      setWpSaveMessage('Neues GLB geladen. Bitte Vorschaubild neu erzeugen.');
+      setUserFile(file);
+      setGlbUploadMode(true);
     } catch (err) { alert(`Fehler: ${err.message}`); }
   };
 
@@ -2485,18 +4138,56 @@ export default function Studio() {
 
   const handleSaveUserModelToLibrary = async () => {
     if (!userModelUrl || !userFile) {
+      setWpSaveMessage('Fehler: Bitte zuerst ein GLB-Modell hochladen.');
       alert('Bitte zuerst ein GLB-Modell hochladen.');
       return;
     }
     if (!userModelThumbUrl) {
+      setWpSaveMessage('Fehler: Bitte zuerst ein Vorschaubild aus dem Sucher erzeugen.');
       alert('Bitte zuerst ein Vorschaubild aus dem Sucher erzeugen.');
       return;
     }
+    const title = getUploadModelName();
+    const description = formatPropInfoText(propMetaForm);
+
+    if (wpApiBaseUrl && WP_API_KEY) {
+      try {
+        const fd = new FormData();
+        fd.append('title', title);
+        fd.append('description', description);
+        fd.append('glb', userFile, userFile.name || 'model.glb');
+        const thumbRes = await fetch(userModelThumbUrl);
+        const thumbBlob = await thumbRes.blob();
+        fd.append('thumbnail', thumbBlob, 'thumbnail.png');
+        const res = await fetch(`${wpApiBaseUrl}/fabets/v1/parts`, {
+          method: 'POST',
+          headers: { 'X-Fabets-Key': WP_API_KEY },
+          body: fd,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        setWpSaveMessage(`Auf WordPress veröffentlicht (Beitrag #${data.post_id}). Kommentar steht im Beitragstext.`);
+        refetchPartLibrary();
+        window.dispatchEvent(new Event('refreshPropsLibrary'));
+        cleanupUploadedModelUI();
+        setPropMetaForm({ description: '', source: '', price: '', currency: 'CHF', link: '' });
+        setActiveTab(TABS.PROPS);
+        setAppMode(APP_MODES.PROPS);
+        return;
+      } catch (err) {
+        const msg = err?.message || String(err);
+        setWpSaveMessage(`WordPress-Upload fehlgeschlagen: ${msg}. Es wird nur lokal gespeichert.`);
+        alert(`WordPress-Upload fehlgeschlagen:\n\n${msg}\n\nDie App legt den Eintrag nur lokal an. Prüfe in WP: Fabets USDZ → API-Key, Parts-Kategorie-ID, PHP-Upload-Limits; in der Browser-Konsole den Network-Tab für POST …/parts.`);
+      }
+    }
+
     const infoText = formatPropInfoText(propMetaForm);
     const partId = `local-part-${Date.now()}`;
     const newPart = {
       id: partId,
-      name: getUploadModelName(),
+      name: title,
       glbUrl: userModelUrl,
       glbFile: userFile,
       thumbnail: userModelThumbUrl,
@@ -2506,7 +4197,12 @@ export default function Studio() {
       local: true,
     };
     setCustomLibraryParts((prev) => [newPart, ...prev]);
-    setWpSaveMessage(`Lokales Prop gespeichert: ${newPart.name}`);
+    const wpTried = !!(wpApiBaseUrl && WP_API_KEY);
+    setWpSaveMessage(
+      wpTried
+        ? `Lokal gespeichert: ${newPart.name} (WordPress-Upload war fehlgeschlagen oder nicht möglich). Liste bleibt nach Neustart erhalten.`
+        : `Lokal gespeichert: ${newPart.name}. Nach App-Neustart weiter unter „Lokale Props“ (IndexedDB).`
+    );
     setPropMetaForm({ description: '', source: '', price: '', currency: 'CHF', link: '' });
     setActiveTab(TABS.PROPS);
     setAppMode(APP_MODES.PROPS);
@@ -2590,8 +4286,283 @@ export default function Studio() {
   const copySelectedVoxelGroup = () => { /* Voxel Copy Logik */ };
   const exportCSV = () => { /* CSV Export Logik */ };
   const handleSaveToWordPress = async () => { /* WP Upload Logik */ };
-  const saveProject = (slot) => { const data = { voxels, paintedFaces, sceneProps }; localStorage.setItem(`fabets_save_${slot}`, JSON.stringify(data)); alert('Gespeichert'); };
-  const loadProject = (slot) => { const data = localStorage.getItem(`fabets_save_${slot}`); if(data) { const parsed = JSON.parse(data); setVoxels(parsed.voxels||[]); setPaintedFaces(parsed.paintedFaces||{}); setSceneProps(parsed.sceneProps||[]); }};
+  const applyProjectSnapshot = useCallback((snapshot) => {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    setVoxels(snapshot.voxels || []);
+    setPaintedFaces(snapshot.paintedFaces || {});
+    setSceneProps(snapshot.sceneProps || []);
+    setSceneModels(snapshot.sceneModels || []);
+    setPipeRuns(Array.isArray(snapshot.pipeRuns) ? snapshot.pipeRuns : []);
+    setSelectedScenePropId(null);
+    setSelectedWeightId(null);
+    setSelectedSceneModelId(null);
+    selectedSceneModelIdRef.current = null;
+    setActiveModelId(null);
+    setPendingPlacementModelId(null);
+    setPartPlacementUi({ active: false, ready: false, snapped: false });
+    const s = snapshot.sceneSettings;
+    if (s && typeof s === 'object') {
+      if (s.hdri != null) setHdri(String(s.hdri));
+      if (typeof s.envIntensity === 'number') setEnvIntensity(s.envIntensity);
+      if (typeof s.envBlur === 'number') setEnvBlur(s.envBlur);
+      if (typeof s.showHdriBackground === 'boolean') setShowHdriBackground(s.showHdriBackground);
+      if (typeof s.showGrid === 'boolean') setShowGrid(s.showGrid);
+      if (typeof s.showFloor === 'boolean') setShowFloor(s.showFloor);
+      if (typeof s.floorOffset === 'number') setFloorOffset(s.floorOffset);
+      if (typeof s.dirLightIntensity === 'number') setDirLightIntensity(s.dirLightIntensity);
+      if (typeof s.ambientLightIntensity === 'number') setAmbientLightIntensity(s.ambientLightIntensity);
+      if (typeof s.tripodLightIntensity === 'number') setTripodLightIntensity(s.tripodLightIntensity);
+      if (typeof s.spotAngle === 'number') setSpotAngle(s.spotAngle);
+      if (typeof s.isPerspective === 'boolean') setIsPerspective(s.isPerspective);
+      if (s.cameraView != null) setCameraView(String(s.cameraView));
+      if (typeof s.viewCubeYaw === 'number') setViewCubeYaw(s.viewCubeYaw);
+      if (typeof s.viewCubePitch === 'number') setViewCubePitch(s.viewCubePitch);
+      if (typeof s.cameraFov === 'number') setCameraFov(s.cameraFov);
+      if (typeof s.globalScale === 'number') setGlobalScale(s.globalScale);
+      if (typeof s.isMirrorXActive === 'boolean') setIsMirrorXActive(s.isMirrorXActive);
+      if (typeof s.isMirrorZActive === 'boolean') setIsMirrorZActive(s.isMirrorZActive);
+      if (typeof s.showDyneemaCables === 'boolean') setShowDyneemaCables(s.showDyneemaCables);
+      if (typeof s.gridColor === 'string' && s.gridColor) setGridColor(s.gridColor);
+      if (typeof s.metaVolumeDemoEnabled === 'boolean') setMetaVolumeDemoEnabled(s.metaVolumeDemoEnabled);
+      if (typeof s.metaBackrestAngle === 'number') setMetaBackrestAngle(s.metaBackrestAngle);
+      if (typeof s.metaHeadrestAngle === 'number') setMetaHeadrestAngle(s.metaHeadrestAngle);
+      if (typeof s.isStaticsActive === 'boolean') setIsStaticsActive(s.isStaticsActive);
+      if (s.femSupportType === FEM_SUPPORT_TYPES.GROUND || s.femSupportType === FEM_SUPPORT_TYPES.ROLLERS) setFemSupportType(s.femSupportType);
+    }
+    return true;
+  }, []);
+  const captureSceneThumbnail = useCallback(() => {
+    const canvas = domCanvasRef.current;
+    if (!canvas || typeof canvas.toDataURL !== 'function') return null;
+    try {
+      return canvas.toDataURL('image/jpeg', 0.8);
+    } catch (error) {
+      return null;
+    }
+  }, []);
+  const saveProject = (slot) => {
+    const data = { voxels, paintedFaces, sceneProps, sceneModels, pipeRuns };
+    try {
+      localStorage.setItem(`fabets_save_${slot}`, JSON.stringify(data));
+      alert('Gespeichert');
+    } catch (error) {
+      alert('Speichern fehlgeschlagen.');
+    }
+  };
+  const loadProject = (slot) => {
+    const data = localStorage.getItem(`fabets_save_${slot}`);
+    if (!data) return;
+    try {
+      const parsed = JSON.parse(data);
+      applyProjectSnapshot(parsed);
+    } catch (error) {
+      alert('Laden fehlgeschlagen.');
+    }
+  };
+  const handleCommitLibrarySave = useCallback(() => {
+    const saveAsync = async () => {
+      const thumbnail = captureSceneThumbnail();
+      if (!thumbnail) {
+        alert('Vorschaubild konnte nicht erzeugt werden. Bitte Ansicht kurz bewegen und erneut speichern.');
+        return;
+      }
+      const nextTitle = String(wpProjectTitle || '').trim() || `Entwurf ${new Date().toLocaleDateString('de-CH')}`;
+
+      if (projectSaveTarget === 'assembly') {
+        const catId = selectedSubgroupCategoryId || subgroupCategories[0]?.id;
+        if (!catId) {
+          alert('Bitte unter Gruppen zuerst einen Ordner anlegen, dann hier den Ordner wählen.');
+          return;
+        }
+        const hasSomething =
+          voxels.length > 0 ||
+          sceneModels.length > 0 ||
+          sceneProps.length > 0 ||
+          pipeRuns.length > 0 ||
+          Object.keys(paintedFaces).length > 0;
+        if (!hasSomething) {
+          alert('Szene ist leer – nichts zu speichern.');
+          return;
+        }
+        const row = {
+          id: THREE.MathUtils.generateUUID(),
+          categoryId: catId,
+          name: nextTitle,
+          createdAt: Date.now(),
+          fullScene: true,
+          thumbnail,
+          voxels: voxels.map((v) => JSON.parse(JSON.stringify(v))),
+          paintedFaces: JSON.parse(JSON.stringify(paintedFaces)),
+          sceneModels: sceneModels.map((m) => JSON.parse(JSON.stringify(m))),
+          sceneProps: sceneProps.map((p) => JSON.parse(JSON.stringify(p))),
+          pipeRuns: pipeRuns.map((r) => JSON.parse(JSON.stringify(r))),
+        };
+        try {
+          const next = [...subgroupModules, row];
+          const db = await openFabetsStudioIdb();
+          await idbReplaceStoreContents(db, SUBGROUP_MODULES_STORE, next);
+          setSubgroupModules(next);
+          setWpSaveMessage(`Baugruppe gespeichert („${nextTitle}“) – unter Gruppen einfügbar.`);
+        } catch (error) {
+          console.warn(error);
+          alert('Baugruppe speichern fehlgeschlagen.');
+        }
+        return;
+      }
+
+      const nextDescription = String(projectDescription || '').trim();
+      const sceneSettings = {
+        hdri,
+        envIntensity,
+        envBlur,
+        showHdriBackground,
+        showGrid,
+        showFloor,
+        floorOffset,
+        dirLightIntensity,
+        ambientLightIntensity,
+        tripodLightIntensity,
+        spotAngle,
+        isPerspective,
+        cameraView,
+        viewCubeYaw,
+        viewCubePitch,
+        cameraFov,
+        globalScale,
+        isMirrorXActive,
+        isMirrorZActive,
+        showDyneemaCables,
+        gridColor,
+        metaVolumeDemoEnabled,
+        metaBackrestAngle,
+        metaHeadrestAngle,
+        isStaticsActive,
+        femSupportType,
+      };
+      const snapshot = { voxels, paintedFaces, sceneProps, sceneModels, pipeRuns, sceneSettings };
+      const nextItem = {
+        id: `demo-${Date.now()}`,
+        title: nextTitle,
+        description: nextDescription,
+        thumbnail,
+        snapshot,
+        createdAt: Date.now(),
+      };
+      if (wpProjectsEndpoint) {
+        try {
+          const response = await fetch(wpProjectsEndpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(WP_API_KEY ? { 'x-fabets-key': WP_API_KEY } : {}),
+            },
+            body: JSON.stringify(nextItem),
+          });
+          if (!response.ok) {
+            const payload = await response.json().catch(() => null);
+            throw new Error(payload?.error || `HTTP ${response.status}`);
+          }
+          await fetchDemoProjectsFromWp();
+          setWpSaveMessage(`Szenen-Projekt gespeichert: ${nextTitle}`);
+          return;
+        } catch (error) {
+          setWpSaveMessage('WP-Speichern fehlgeschlagen, lokal gespeichert.');
+        }
+      }
+      setDemoProjects((prev) => [nextItem, ...prev].slice(0, MAX_DEMO_PROJECTS));
+      setWpSaveMessage(`Szenen-Projekt gespeichert: ${nextTitle}`);
+    };
+    saveAsync();
+  }, [
+    captureSceneThumbnail,
+    wpProjectTitle,
+    projectDescription,
+    projectSaveTarget,
+    voxels,
+    paintedFaces,
+    sceneProps,
+    sceneModels,
+    pipeRuns,
+    selectedSubgroupCategoryId,
+    subgroupCategories,
+    subgroupModules,
+    wpProjectsEndpoint,
+    WP_API_KEY,
+    fetchDemoProjectsFromWp,
+    hdri,
+    envIntensity,
+    envBlur,
+    showHdriBackground,
+    showGrid,
+    showFloor,
+    floorOffset,
+    dirLightIntensity,
+    ambientLightIntensity,
+    tripodLightIntensity,
+    spotAngle,
+    isPerspective,
+    cameraView,
+    viewCubeYaw,
+    viewCubePitch,
+    cameraFov,
+    globalScale,
+    isMirrorXActive,
+    isMirrorZActive,
+    showDyneemaCables,
+    gridColor,
+    metaVolumeDemoEnabled,
+    metaBackrestAngle,
+    metaHeadrestAngle,
+    isStaticsActive,
+    femSupportType,
+  ]);
+  const loadDemoProject = useCallback((demo) => {
+    if (!demo?.snapshot) return;
+    const ok = applyProjectSnapshot(demo.snapshot);
+    if (!ok) return;
+    if (demo.title) setWpProjectTitle(demo.title);
+    setProjectDescription(String(demo.description || ''));
+    setWpSaveMessage(`Demo geladen: ${demo.title || 'Unbenannt'}`);
+  }, [applyProjectSnapshot]);
+  const deleteDemoProject = useCallback((id) => {
+    if (!id) return;
+    const deleteAsync = async () => {
+      if (wpProjectsEndpoint) {
+        try {
+          const response = await fetch(`${wpProjectsEndpoint}/${encodeURIComponent(String(id))}`, {
+            method: 'DELETE',
+            headers: {
+              ...(WP_API_KEY ? { 'x-fabets-key': WP_API_KEY } : {})
+            }
+          });
+          if (!response.ok) {
+            const payload = await response.json().catch(() => null);
+            throw new Error(payload?.error || `HTTP ${response.status}`);
+          }
+          await fetchDemoProjectsFromWp();
+          return;
+        } catch (error) {
+          setWpSaveMessage('WP-Löschen fehlgeschlagen, lokaler Eintrag entfernt.');
+        }
+      }
+      setDemoProjects((prev) => prev.filter((demo) => demo.id !== id));
+    };
+    deleteAsync();
+  }, [wpProjectsEndpoint, WP_API_KEY, fetchDemoProjectsFromWp]);
+
+  const clearLocalBaugruppenForAdmin = useCallback(async () => {
+    const db = await openFabetsStudioIdb();
+    const def = { id: 'cat-default', name: 'Meine Baugruppen' };
+    await idbReplaceStoreContents(db, SUBGROUP_CATEGORIES_STORE, [def]);
+    await idbReplaceStoreContents(db, SUBGROUP_MODULES_STORE, []);
+    setSubgroupCategories([def]);
+    setSubgroupModules([]);
+    setSelectedSubgroupCategoryId('cat-default');
+  }, []);
+
+  const clearLocalCustomPartsForAdmin = useCallback(() => {
+    setCustomLibraryParts([]);
+  }, []);
 
   const getHitWorldNormal = (hit, targetNormal, normalMatrix) => {
     if (!hit?.face || !hit?.object) return false;
@@ -2637,17 +4608,23 @@ export default function Studio() {
           Number((targetVoxel.position[2] + normal[2] * surfaceOffset).toFixed(4))
         ]
       }));
+      commitMirroredMenuPartClones(activePlacementModelId);
       setActiveModelId(activePlacementModelId);
       setPendingPlacementModelId(null);
-      setDragModeUi({ visible: true, freeMove: false });
       setPartPlacementUi((prev) => ({ ...prev, active: true, ready: true, snapped: true }));
       return;
     }
 
     if (pendingPlacementModelId != null && activeTool === TOOLS.PLACE_PART) {
+      // Beim ersten Klick auf ein Voxel die Position sicher aus dem aktuellen Event
+      // berechnen, bevor der Pending-Modus beendet wird.
+      const mid = pendingPlacementModelId;
+      applySceneModelDrag(mid, e);
+      commitMirroredMenuPartClones(mid);
       setPendingPlacementModelId(null);
       setActiveModelId(null);
-      setDragModeUi({ visible: false, freeMove: false });
+      modelDragStateRef.current = { isDragging: false, modelId: null, pointerId: null };
+      partDragActivationRef.current = { armed: false, startX: 0, startY: 0 };
       setPartPlacementUi({ active: false, ready: false, snapped: false });
       return;
     }
@@ -2658,7 +4635,6 @@ export default function Studio() {
       }
       modelDragStateRef.current.isDragging = false;
       modelDragStateRef.current.pointerId = null;
-      setDragModeUi({ visible: false, freeMove: false });
       setActiveModelId(null);
       if (e?.stopPropagation) e.stopPropagation();
       return;
@@ -2670,19 +4646,47 @@ export default function Studio() {
     }
     if (isPaintMode && activeColor !== null) {
       if (!e?.object?.isMesh) return;
-      setVoxels((prev) => prev.map((voxel) => (voxel.id === id ? { ...voxel, color: activeColor === PAINT_CLEAR ? null : activeColor } : voxel)));
+      setVoxels((prev) => {
+        const root = prev.find((v) => v.id === id);
+        if (!root) return prev;
+        const nextColor = activeColor === PAINT_CLEAR ? null : activeColor;
+        if (!isMirrorXActive && !isMirrorZActive) {
+          return prev.map((voxel) => (voxel.id === id ? { ...voxel, color: nextColor } : voxel));
+        }
+        const targetIds = new Set([id]);
+        for (const p of expandSymmetricWorldPositions(root.position, isMirrorXActive, isMirrorZActive)) {
+          const twin = prev.find((w) => posKey4(w.position) === posKey4(p));
+          if (twin) targetIds.add(twin.id);
+        }
+        return prev.map((voxel) => (targetIds.has(voxel.id) ? { ...voxel, color: nextColor } : voxel));
+      });
+      return;
+    }
+    /** Voxelauswahl für Baugruppen-Teilmenge: im Tab „Gruppen“, nicht im Props-Menü. */
+    if (activeTab === TABS.GROUPS) {
+      if (e.shiftKey) setSelectedVoxels((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id]));
+      else setSelectedVoxels((prev) => (prev.length === 1 && prev[0] === id ? [] : [id]));
       return;
     }
     if (!isStructureMode && !isVoxelBuildContext) return;
 
-    if (activeTool === TOOLS.CORE && activeTab === TABS.PROPS) {
-      setPaintedFaces({...paintedFaces, [`${id}-core`]: { shape: TOOLS.SHAPE_PANEL, material: TOOLS.CORE }});
-    } else if (activeTool === TOOLS.MOVE && activeTab === TABS.PROPS) {
-      if (e.shiftKey) setSelectedVoxels(prev => prev.includes(id) ? prev.filter(v => v !== id) : [...prev, id]);
-      else setSelectedVoxels(prev => (prev.length === 1 && prev[0] === id) ? [] : [id]);
-    } else if (activeTab === TABS.MATERIALS) {
-      const faceIndex = Math.floor(e.faceIndex / 2); 
-      setPaintedFaces({ ...paintedFaces, [`${id}-${faceIndex}`]: { shape: selectedShape, material: selectedMaterial } });
+    if (activeTab === TABS.MATERIALS) {
+      const faceIndex = Math.floor(e.faceIndex / 2);
+      setPaintedFaces((prev) => {
+        const payload = { shape: selectedShape, material: selectedMaterial };
+        const next = { ...prev, [`${id}-${faceIndex}`]: payload };
+        const source = voxels.find((v) => v.id === id);
+        if (!source || (!isMirrorXActive && !isMirrorZActive)) return next;
+        for (const [mx, mz] of mirrorPaintTransformPairs(isMirrorXActive, isMirrorZActive)) {
+          const p = mirrorWorldPositionXZ(source.position, mx, mz);
+          const twin = voxels.find((w) => posKey4(w.position) === posKey4(p));
+          if (twin) {
+            const f2 = mirroredFaceIndexXZ(faceIndex, mx, mz);
+            next[`${twin.id}-${f2}`] = payload;
+          }
+        }
+        return next;
+      });
     }
   };
   const handlePropSocketBuild = (e) => { /* Wird bei Bedarf im Detail geladen */ };
@@ -2694,56 +4698,79 @@ export default function Studio() {
       if (faceIndex !== -1 && paintedFaces[faceKey]) {
         const newFaces = { ...paintedFaces };
         delete newFaces[faceKey];
-        if (isMirrorXActive) {
-          const clickedVoxel = voxels.find(v => v.id === id);
-          if (clickedVoxel && Math.abs(clickedVoxel.position[0]) > 0.0001) {
-            const mirrorPos = getMirrorPosition(clickedVoxel.position);
-            const mirrorVoxel = voxels.find(v => Math.abs(v.position[0] - mirrorPos[0]) < 0.0001 && Math.abs(v.position[1] - mirrorPos[1]) < 0.0001 && Math.abs(v.position[2] - mirrorPos[2]) < 0.0001);
-            if (mirrorVoxel) delete newFaces[`${mirrorVoxel.id}-${faceIndex}`];
+        const clickedVoxel = voxels.find((v) => v.id === id);
+        if (clickedVoxel && (isMirrorXActive || isMirrorZActive)) {
+          for (const [mx, mz] of mirrorPaintTransformPairs(isMirrorXActive, isMirrorZActive)) {
+            const mirrorPos = mirrorWorldPositionXZ(clickedVoxel.position, mx, mz);
+            const mirrorVoxel = voxels.find((v) => posKey4(v.position) === posKey4(mirrorPos));
+            if (mirrorVoxel) {
+              const mf = mirroredFaceIndexXZ(faceIndex, mx, mz);
+              delete newFaces[`${mirrorVoxel.id}-${mf}`];
+            }
           }
         }
         setPaintedFaces(newFaces);
       } else {
-        let updatedVoxels = voxels.filter(v => v.id !== id);
-        let newFaces = { ...paintedFaces };
-        Object.keys(newFaces).forEach(k => { if (k.startsWith(`${id}-`)) delete newFaces[k]; });
-        if (isMirrorXActive) {
-          const deletedVoxel = voxels.find(v => v.id === id);
-          if (deletedVoxel && Math.abs(deletedVoxel.position[0]) > 0.0001) {
-            const mirrorPos = getMirrorPosition(deletedVoxel.position);
-            const mirrorVoxel = voxels.find(v => Math.abs(v.position[0] - mirrorPos[0]) < 0.0001 && Math.abs(v.position[1] - mirrorPos[1]) < 0.0001 && Math.abs(v.position[2] - mirrorPos[2]) < 0.0001);
-            if (mirrorVoxel) {
-              updatedVoxels = updatedVoxels.filter(v => v.id !== mirrorVoxel.id);
-              Object.keys(newFaces).forEach(k => { if (k.startsWith(`${mirrorVoxel.id}-`)) delete newFaces[k]; });
-            }
+        const rootVoxel = voxels.find((v) => v.id === id);
+        const idsToRemove = new Set([id]);
+        if (rootVoxel && (isMirrorXActive || isMirrorZActive)) {
+          for (const p of expandSymmetricWorldPositions(rootVoxel.position, isMirrorXActive, isMirrorZActive)) {
+            const symVoxel = voxels.find((v) => posKey4(v.position) === posKey4(p));
+            if (symVoxel) idsToRemove.add(symVoxel.id);
           }
         }
+        const updatedVoxels = voxels.filter((v) => !idsToRemove.has(v.id));
+        const newFaces = { ...paintedFaces };
+        idsToRemove.forEach((rmId) => {
+          Object.keys(newFaces).forEach((k) => { if (k.startsWith(`${rmId}-`)) delete newFaces[k]; });
+        });
         setVoxels(updatedVoxels);
         setPaintedFaces(newFaces);
       }
     } else if (type === 'prop') {
-      setSceneProps(sceneProps.filter(p => p.id !== id));
-      if (selectedScenePropId === id) setSelectedScenePropId(null);
+      const root = sceneProps.find((p) => p.id === id);
+      let idsToRemove = new Set([id]);
+      if (root && Array.isArray(root.position) && root.position.length >= 3 && (isMirrorXActive || isMirrorZActive)) {
+        const keys = new Set(expandSymmetricWorldPositions(root.position, isMirrorXActive, isMirrorZActive).map(posKey4));
+        sceneProps.forEach((p) => {
+          if (p.type === root.type && Array.isArray(p.position) && p.position.length >= 3 && keys.has(posKey4(p.position))) {
+            idsToRemove.add(p.id);
+          }
+        });
+      }
+      setSceneProps(sceneProps.filter((p) => !idsToRemove.has(p.id)));
+      if (idsToRemove.has(selectedScenePropId)) setSelectedScenePropId(null);
     } else if (type === 'model') {
+      const rootModel = sceneModels.find((m) => m.id === id);
+      let idsToRemove = new Set([id]);
+      if (rootModel && Array.isArray(rootModel.position) && rootModel.position.length >= 3 && (isMirrorXActive || isMirrorZActive)) {
+        const keys = new Set(expandSymmetricWorldPositions(rootModel.position, isMirrorXActive, isMirrorZActive).map(posKey4));
+        sceneModels.forEach((m) => {
+          if (Array.isArray(m.position) && m.position.length >= 3 && keys.has(posKey4(m.position))) {
+            if (m.type === rootModel.type && String(m.url || '') === String(rootModel.url || '')) idsToRemove.add(m.id);
+          }
+        });
+      }
       setSceneModels((prev) => prev
-        .filter((model) => model.id !== id)
+        .filter((model) => !idsToRemove.has(model.id))
         .map((model) => {
-          if (model?.hingeLink?.masterId === id) {
+          if (model?.hingeLink?.masterId != null && idsToRemove.has(model.hingeLink.masterId)) {
             const next = { ...model };
             delete next.hingeLink;
             return next;
           }
           return model;
         }));
-      setSelectedWeightId((prev) => (prev === id ? null : prev));
-      if (selectedSceneModelIdRef.current === id) selectedSceneModelIdRef.current = null;
-      setSelectedSceneModelId((prev) => (prev === id ? null : prev));
-      setHingePairSourceId((prev) => (prev === id ? null : prev));
+      setSelectedWeightId((prev) => (idsToRemove.has(prev) ? null : prev));
+      if (selectedSceneModelIdRef.current != null && idsToRemove.has(selectedSceneModelIdRef.current)) selectedSceneModelIdRef.current = null;
+      setSelectedSceneModelId((prev) => (idsToRemove.has(prev) ? null : prev));
+      setHingePairSourceId((prev) => (idsToRemove.has(prev) ? null : prev));
+    } else if (type === 'pipe') {
+      setPipeRuns((prev) => prev.filter((p) => p.id !== id));
     }
   };
   const updateScenePropPosition = (propId, axisIndex, value) => { /* Props Position Update */ };
   const USDZ_EMAIL_ENDPOINT = process.env.REACT_APP_USDZ_MAIL_ENDPOINT || 'https://fabets.builders/wp-json/fabets/v1/send-usdz';
-  const USDZ_EMAIL_API_KEY = process.env.REACT_APP_USDZ_MAIL_API_KEY || '';
   const usdzFileName = `${wpProjectTitle?.trim()?.replace(/\s+/g, '_') || 'mein_projekt'}.usdz`;
 
   const createUsdzBlob = useCallback(async () => {
@@ -2853,8 +4880,8 @@ export default function Studio() {
       document.body.appendChild(link);
       link.click();
 
-      // Aufräumen
-      document.body.removeChild(link);
+      // Aufräumen (sicher: Browser/Extensions können den Knoten schon entfernt haben)
+      if (link.parentNode) link.parentNode.removeChild(link);
       URL.revokeObjectURL(url);
     } catch (error) {
       console.error('Fehler beim USDZ Export:', error);
@@ -2878,7 +4905,7 @@ export default function Studio() {
       formData.append('email', targetEmail);
       formData.append('subject', `USDZ Export: ${wpProjectTitle || 'Mein Projekt'}`);
       formData.append('file', blob, usdzFileName);
-      if (USDZ_EMAIL_API_KEY) formData.append('api_key', USDZ_EMAIL_API_KEY);
+      if (WP_API_KEY) formData.append('api_key', WP_API_KEY);
 
       const response = await fetch(USDZ_EMAIL_ENDPOINT, {
         method: 'POST',
@@ -2930,19 +4957,11 @@ export default function Studio() {
       const direction = (key === 'q' || key === 'arrowleft' || key === 'arrowdown') ? -1 : 1;
       const axis = (key === 'arrowup' || key === 'arrowdown') ? 'x' : 'y';
       rotateSceneModel(modelId, direction, axis);
-      if (lastPointerClientRef.current) {
-        requestAnimationFrame(() => applySceneModelDrag(modelId, { ...lastPointerClientRef.current, intersections: [] }));
-      }
+      // Kein applySceneModelDrag: sonst Raycast mit oft veralteter Mausposition → Prop springt auf falsche Voxelfläche.
+      // Mausrad beim aktiven Drag: siehe handleSceneModelWheel (nur wenn isDragging).
     };
     window.addEventListener('keydown', handleModelRotateKey);
     return () => { window.removeEventListener('keydown', handleModelRotateKey); };
-  }, []);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setViewCubeYaw((prev) => (prev + 0.7) % 360);
-    }, 40);
-    return () => window.clearInterval(timer);
   }, []);
 
   // Jeder Voxel im Array zählt genau einmal mit 5 CHF
@@ -2976,6 +4995,88 @@ export default function Studio() {
     };
   }, [voxels, totalCost]);
 
+  /** Umschließende Box: feste Voxel + Bau-Vorschau (Zug/Hover), inkl. Spiegel-Vorschau. */
+  const liveEnvelopeDimensions = useMemo(() => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    let any = false;
+    const addBoxAt = (pos, scale = 1) => {
+      const half = (VOXEL_SIZE * scale) / 2;
+      const [x, y, z] = pos;
+      minX = Math.min(minX, x - half);
+      minY = Math.min(minY, y - half);
+      minZ = Math.min(minZ, z - half);
+      maxX = Math.max(maxX, x + half);
+      maxY = Math.max(maxY, y + half);
+      maxZ = Math.max(maxZ, z + half);
+      any = true;
+    };
+    for (const voxel of voxels) {
+      addBoxAt(voxel.position, voxel.scale || 1);
+    }
+    const buildPreview =
+      activeTab === TABS.PROPS && activeTool === TOOLS.BUILD;
+    if (buildPreview) {
+      if (isDrawing && tempVoxels.length > 0) {
+        for (const p of tempVoxels) {
+          for (const q of expandSymmetricWorldPositions(p, isMirrorXActive, isMirrorZActive)) {
+            addBoxAt(q, 1);
+          }
+        }
+      } else if (previewVoxel) {
+        for (const q of expandSymmetricWorldPositions(previewVoxel, isMirrorXActive, isMirrorZActive)) {
+          addBoxAt(q, 1);
+        }
+      }
+    }
+    if (!any) return { width: 0, height: 0, depth: 0 };
+    return {
+      width: maxX - minX,
+      height: maxY - minY,
+      depth: maxZ - minZ,
+    };
+  }, [
+    voxels,
+    activeTab,
+    activeTool,
+    isDrawing,
+    tempVoxels,
+    previewVoxel,
+    isMirrorXActive,
+    isMirrorZActive,
+  ]);
+
+  /** Außenlänge Träger (Zug) für BOM — früher zusätzlich Linie/Label in der Szene. */
+  const buildBeamPreview = useMemo(() => {
+    if (activeTab !== TABS.PROPS || activeTool !== TOOLS.BUILD || !isDrawing || !extrudeNormal || tempVoxels.length < 1) {
+      return null;
+    }
+    const n = extrudeNormal;
+    const first = tempVoxels[0];
+    const last = tempVoxels[tempVoxels.length - 1];
+    const half = VOXEL_SIZE / 2;
+    const bx = first[0] - n[0] * half;
+    const by = first[1] - n[1] * half;
+    const bz = first[2] - n[2] * half;
+    const fx = last[0] + n[0] * half;
+    const fy = last[1] + n[1] * half;
+    const fz = last[2] + n[2] * half;
+    const spanM = Math.hypot(fx - bx, fy - by, fz - bz);
+    return {
+      spanMm: Math.round(spanM * 1000),
+      cells: tempVoxels.length,
+    };
+  }, [activeTab, activeTool, isDrawing, extrudeNormal, tempVoxels]);
+
+  const buildPreviewAffectsEnvelope =
+    activeTab === TABS.PROPS &&
+    activeTool === TOOLS.BUILD &&
+    ((isDrawing && tempVoxels.length > 0) || (!isDrawing && previewVoxel != null));
+
   const setCameraPreset = useCallback((mode) => {
     if (mode === 'perspective') {
       setIsPerspective(true);
@@ -2986,6 +5087,12 @@ export default function Studio() {
     }
     setResetCam((prev) => prev + 1);
   }, []);
+
+  /** Nur in die Perspektive wechseln; `cameraView` beibehalten, damit CameraController nicht sofort auf Iso zurückspringt (freies Drehen am Cube). */
+  const onNavCubeBeginOrbitDrag = useCallback(() => {
+    setIsPerspective(true);
+  }, []);
+
   const FORM_DEFS = useMemo(() => Object.fromEntries(catalog.panelForms.map(item => [item.id, item])), [catalog.panelForms]);
   
   const TEXTURE_DEFS = useMemo(() => {
@@ -2996,6 +5103,7 @@ export default function Studio() {
           {
             id: item.id,
             name: item.name,
+            textureCategoryId: category.id,
             type: 'standard',
             category: category.name,
             texture: item.path,
@@ -3011,7 +5119,31 @@ export default function Studio() {
   }, [textureCatalog]);
 
   const MATERIAL_DEFS = useMemo(() => ({ ...Object.fromEntries(catalog.materials.map(item => [item.id, item])), ...TEXTURE_DEFS }), [catalog.materials, TEXTURE_DEFS]);
-  
+
+  const applySurfaceMaterialToSceneModels = useCallback((modelId) => {
+    if (!selectedMaterial) return;
+    const matDef = MATERIAL_DEFS[selectedMaterial];
+    if (!matDef || matDef.type === 'video') return;
+    setSceneModels((prev) => {
+      const root = prev.find((m) => m.id === modelId);
+      if (!root || !Array.isArray(root.position) || root.position.length < 3) {
+        return prev.map((m) => (m.id === modelId ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null } : m));
+      }
+      if (!isMirrorXActive && !isMirrorZActive) {
+        return prev.map((m) => (m.id === modelId ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null } : m));
+      }
+      const keys = new Set(expandSymmetricWorldPositions(root.position, isMirrorXActive, isMirrorZActive).map(posKey4));
+      const rootUrl = String(root.url || '');
+      const rootType = root.type;
+      return prev.map((m) => {
+        if (!Array.isArray(m.position) || m.position.length < 3) return m;
+        if (m.type !== rootType) return m;
+        if (rootUrl && String(m.url || '') !== rootUrl) return m;
+        return keys.has(posKey4(m.position)) ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null } : m;
+      });
+    });
+  }, [selectedMaterial, isMirrorXActive, isMirrorZActive, MATERIAL_DEFS]);
+
   const groupedMaterials = useMemo(() => {
     const groups = {};
     Object.values(MATERIAL_DEFS).forEach(mat => {
@@ -3024,8 +5156,8 @@ export default function Studio() {
 
   const voxelStressColors = useMemo(() => {
     if (!isStaticsActive) return {};
-    return Object.fromEntries(voxels.map((voxel) => [voxel.id, getVoxelStressColor(voxel, voxels, sceneModels, femSupportType)]));
-  }, [isStaticsActive, voxels, sceneModels, femSupportType]);
+    return Object.fromEntries(voxels.map((voxel) => [voxel.id, getVoxelStressColor(voxel, voxels, sceneModels, femSupportType, pipeRuns)]));
+  }, [isStaticsActive, voxels, sceneModels, femSupportType, pipeRuns]);
 
   const criticalVoxelCount = useMemo(() => {
     if (!isStaticsActive) return 0;
@@ -3034,6 +5166,84 @@ export default function Studio() {
       return (color === '#f59e0b' || color === '#ef4444' || color === '#991b1b') ? count + 1 : count;
     }, 0);
   }, [isStaticsActive, voxels, voxelStressColors]);
+
+  /** Aggregierte Kennzahlen aus demselben Heuristik-Modell wie die Färbung (dimensionslos). */
+  const femApproxSummary = useMemo(() => {
+    if (!isStaticsActive || voxels.length === 0) return null;
+    let maxStress = 0;
+    let sumStress = 0;
+    for (const v of voxels) {
+      const { finalStress } = computeVoxelStressMetrics(v, voxels, sceneModels, femSupportType, pipeRuns);
+      maxStress = Math.max(maxStress, finalStress);
+      sumStress += finalStress;
+    }
+    const meanStress = sumStress / voxels.length;
+    const weights = sceneModels.filter((m) => m.type === 'TEST_WEIGHT');
+    const totalTestWeightKg = weights.reduce((acc, m) => acc + (Number(m.weightValue) || 0), 0);
+    return {
+      maxStress,
+      meanStress,
+      maxTierLabel: femStressIndexTierLabel(maxStress),
+      voxelCount: voxels.length,
+      testWeightCount: weights.length,
+      totalTestWeightKg,
+    };
+  }, [isStaticsActive, voxels, sceneModels, femSupportType, pipeRuns]);
+
+  const applyFemReferencePersonLoad = useCallback(() => {
+    const kg = FEM_REFERENCE_SCENARIO.personMassKg;
+    const weights = sceneModels.filter((m) => m.type === 'TEST_WEIGHT');
+    if (!weights.length) {
+      setAppMode(APP_MODES.PROPS);
+      setActiveTool(TOOLS.PLACE_WEIGHT);
+      setActiveMenuProp('Prüfgewicht');
+      return;
+    }
+    setSceneModels((prev) => prev.map((m) => (m.type === 'TEST_WEIGHT' ? { ...m, weightValue: kg } : m)));
+    setSelectedWeightId((prev) => (prev && weights.some((w) => w.id === prev) ? prev : weights[0].id));
+  }, [sceneModels]);
+
+  const mirrorHelperLayout = useMemo(() => {
+    const pad = GRID * 3;
+    const minSpan = GRID * 6;
+    if (!voxels.length) {
+      return {
+        yMid: VOXEL_SIZE * 2,
+        xMid: 0,
+        zMid: 0,
+        spanX: minSpan,
+        spanZ: minSpan,
+        spanY: VOXEL_SIZE * 8,
+      };
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const v of voxels) {
+      const [x, y, z] = v.position;
+      const s = (v.scale || 1) * VOXEL_SIZE * 0.55;
+      minX = Math.min(minX, x - s);
+      maxX = Math.max(maxX, x + s);
+      minY = Math.min(minY, y - s);
+      maxY = Math.max(maxY, y + s);
+      minZ = Math.min(minZ, z - s);
+      maxZ = Math.max(maxZ, z + s);
+    }
+    const xMid = (minX + maxX) / 2;
+    const zMid = (minZ + maxZ) / 2;
+    const yMid = (minY + maxY) / 2;
+    return {
+      xMid,
+      zMid,
+      yMid,
+      spanX: Math.max(maxX - minX, minSpan) + pad,
+      spanZ: Math.max(maxZ - minZ, minSpan) + pad,
+      spanY: Math.max(maxY - minY, minSpan) + pad,
+    };
+  }, [voxels]);
 
   const bracingSuggestions = useMemo(() => {
     if (!isStaticsActive || voxels.length === 0) return [];
@@ -3251,7 +5461,7 @@ export default function Studio() {
       doc.text(`Pack-Volumen:`, dataColX, 114);
       doc.text(`${stats.volume.toFixed(1)} L`, valueRightX, 114, { align: 'right' });
 
-      doc.text(`Basis-Träger (Voxel):`, dataColX, 124);
+      doc.text(`${voxelBuildMenu.title}:`, dataColX, 124);
       doc.text(`${stats.elements} Stk.`, valueRightX, 124, { align: 'right' });
 
       doc.setDrawColor(203, 213, 225);
@@ -3410,23 +5620,254 @@ export default function Studio() {
   };
 
   return (
-    <div className="bg-[#f4f6f8] text-[#1e293b] h-screen flex flex-col font-sans overflow-hidden">
-      <div className="flex flex-1 overflow-hidden">
-        <aside className="bg-[#fcfcfc] text-slate-500 text-xs font-semibold flex flex-col items-center py-4 space-y-2 h-full w-20 z-40 border-r border-[#e2e8f0] shadow-sm">
-          {[{ id: TABS.PROJECTS, icon: Folder, label: 'Projects' }, { id: TABS.PROPS, icon: Armchair, label: 'Props' }, { id: TABS.MATERIALS, icon: Palette, label: 'Materials' }].map(tab => (
-            <button key={tab.id} onClick={() => handleTabChange(tab.id)} className={`flex flex-col items-center gap-1 w-full py-3 transition-all ${activeTab === tab.id ? 'bg-[#eff6ff] text-[#2563eb] border-l-2 border-[#2563eb]' : 'hover:bg-[#f8fafc] hover:text-[#1e293b]'}`}>
+    <div className={`${studioUi.shellBg} ${studioUi.shellText} h-screen flex flex-col font-sans overflow-hidden antialiased`}>
+      <div className={`flex flex-1 overflow-hidden min-h-0 ${isIphoneStudioUi ? 'flex-col' : ''}`}>
+        <aside className={`${studioUi.navRail} text-xs font-semibold h-full w-20 z-40 ${isIphoneStudioUi ? 'hidden' : 'flex flex-col items-center py-4 space-y-2'}`}>
+          {[{ id: TABS.PROJECTS, icon: Folder, label: 'Projects' }, { id: TABS.GROUPS, icon: Layers, label: 'Gruppen' }, { id: TABS.PROPS, icon: Armchair, label: 'Props' }, { id: TABS.MATERIALS, icon: Palette, label: 'Materials' }].map(tab => (
+            <button key={tab.id} onClick={() => handleTabChange(tab.id)} className={`flex flex-col items-center gap-1 w-full py-3 transition-all ${activeTab === tab.id ? studioUi.navRailTabActive : studioUi.navRailTabIdle}`}>
               <tab.icon size={20} /><span className="text-[9px] uppercase tracking-tighter mt-1">{tab.label}</span>
             </button>
           ))}
         </aside>
 
-        <aside className="w-72 bg-[#fcfcfc] border-r border-[#e2e8f0] flex flex-col z-30 shadow-sm relative">
-          
-          <div className="p-6 overflow-y-auto h-full">
+        <aside
+          className={`flex flex-col z-[100] shadow-sm bg-[var(--fabets-panel)] ${
+            isIphoneStudioUi
+              ? iphoneSheet === 'nav'
+                ? 'fixed inset-0 w-full max-w-none border-0 flex pt-[env(safe-area-inset-top,0px)] pb-0'
+                : 'hidden'
+              : 'relative w-72 border-r border-[var(--fabets-border)] z-30'
+          }`}
+        >
+          {isIphoneStudioUi && iphoneSheet === 'nav' && (
+            <>
+              <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-3 py-2.5 bg-white">
+                <span className="text-sm font-bold text-slate-800 tracking-tight">Fabets</span>
+                <button
+                  type="button"
+                  className="rounded-full p-2 bg-slate-100 text-slate-600 active:bg-slate-200"
+                  aria-label="Schließen"
+                  onClick={() => setIphoneSheet(null)}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50 px-2 py-2">
+                {[{ id: TABS.PROJECTS, icon: Folder, label: 'Projects' }, { id: TABS.GROUPS, icon: Layers, label: 'Gruppen' }, { id: TABS.PROPS, icon: Armchair, label: 'Props' }, { id: TABS.MATERIALS, icon: Palette, label: 'Materials' }].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => handleTabChange(tab.id)}
+                    className={`shrink-0 flex flex-col items-center gap-0.5 rounded-lg px-3 py-2 text-[9px] font-bold uppercase tracking-tight ${
+                      activeTab === tab.id ? 'bg-blue-50 text-blue-600' : 'text-slate-500 bg-white/90 border border-slate-200'
+                    }`}
+                  >
+                    <tab.icon size={18} />
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          <div
+            className={`${studioUi.panelBody} overflow-y-auto h-full flex-1 min-h-0 pb-[max(1rem,env(safe-area-inset-bottom,0px))]`}
+          >
+            {isAdminUploadsEnabled && (
+              <div className="mb-3 rounded border border-violet-200 bg-violet-50/90 p-2.5">
+                <label className="flex cursor-pointer select-none items-start gap-2 text-[11px] text-violet-950">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 rounded border-violet-400 text-violet-700 focus:ring-violet-500"
+                    checked={fabetsMenuEditorMode}
+                    onChange={(e) => {
+                      setFabetsMenuEditorMode(e.target.checked);
+                      setFabetsMenuEditTarget(null);
+                    }}
+                  />
+                  <span>
+                    <span className="font-bold">Menü-Editor</span>
+                    <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                      {' '}
+                      — In Materials, Props (WordPress + lokale Kacheln + Voxel-Rahmen-Kachel), Gruppen und Demo-Projekte auf den Eintrag klicken; Bearbeiten oder Medien/Beitragstext entfernen.
+                    </LeftPanelBeginnerChrome>
+                  </span>
+                </label>
+              </div>
+            )}
+            {isAdminUploadsEnabled && (
+              <div className="mb-3 rounded border border-sky-200 bg-sky-50/90 p-2.5">
+                <label className="flex cursor-pointer select-none items-center gap-2 text-[11px] text-sky-950">
+                  <input
+                    type="checkbox"
+                    checked={showLeftPanelTutorial}
+                    onChange={(e) => setShowLeftPanelTutorial(e.target.checked)}
+                    className="mt-0.5 rounded border-sky-400 text-sky-700 focus:ring-sky-500"
+                    aria-label="Einsteiger-Modus: Erläuterungstexte in der linken Spalte anzeigen"
+                  />
+                  <span className="font-bold">Einsteiger-Modus</span>
+                </label>
+              </div>
+            )}
             {activeTab === TABS.PROJECTS && (
-              <div className="flex flex-col gap-6 text-slate-700">
+              <div className="flex flex-col gap-panel-gap text-slate-700">
+                <div className={`${studioUi.card} p-4 space-y-2`}>
+                  <h3 className={`${studioUi.sectionLabel}`}>Erscheinungsbild</h3>
+                  <p className="text-[10px] leading-snug text-[var(--fabets-on-surface-variant)]">
+                    Mehrere Gestaltungsvarianten (Farben, Kontrast). Auswahl wird nur in diesem Browser gespeichert.
+                  </p>
+                  <label className="sr-only" htmlFor="fabets-appearance-theme">
+                    Erscheinungsbild
+                  </label>
+                  <select
+                    id="fabets-appearance-theme"
+                    value={themeId}
+                    onChange={(e) => setThemeId(e.target.value)}
+                    className={studioUi.field}
+                  >
+                    {appearanceThemes.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[9px] text-slate-500 leading-snug">
+                    {appearanceThemes.find((x) => x.id === themeId)?.description}
+                  </p>
+                </div>
+                <div className={`${studioUi.card} p-3 space-y-3`}>
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <h3 className={`${studioUi.sectionLabel} mb-2`}>Szene speichern</h3>
+                  </LeftPanelBeginnerChrome>
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <p className="text-[10px] text-slate-500 leading-snug">
+                      Ein Klick erzeugt ein <strong className="text-slate-600">Vorschaubild</strong> aus der aktuellen Ansicht. Wähle, ob die <strong className="text-slate-600">komplette Szene inkl. HDRI, Licht und Raster</strong> in der Demo-Bibliothek landet, oder nur die <strong className="text-slate-600">Geometrie als Baugruppe</strong> (Gruppen-Library, lokal).
+                    </p>
+                  </LeftPanelBeginnerChrome>
+                  <input
+                    type="text"
+                    value={wpProjectTitle}
+                    onChange={(e) => setWpProjectTitle(e.target.value)}
+                    placeholder="Name (Projekt oder Baugruppe)"
+                    className={studioUi.field}
+                  />
+                  <textarea
+                    value={projectDescription}
+                    onChange={(e) => setProjectDescription(e.target.value)}
+                    placeholder="Kurzbeschreibung (nur bei Szenen-Projekt sichtbar)"
+                    rows={3}
+                    disabled={projectSaveTarget === 'assembly'}
+                    className={`${studioUi.field} resize-y disabled:bg-slate-50 disabled:text-slate-400`}
+                  />
+                  <div className="space-y-2 text-[11px] text-slate-700">
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="fabets-save-target"
+                        checked={projectSaveTarget === 'scene'}
+                        onChange={() => setProjectSaveTarget('scene')}
+                        className="mt-0.5 rounded-full border-slate-300 text-[#2563eb] focus:ring-[#2563eb]"
+                      />
+                      <span>
+                        <span className="font-bold text-slate-800">Szenen-Projekt</span>
+                        <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                          {' '}(Demo-Bibliothek: Voxel, Props, Rohre, HDRI, Umgebungslicht, Raster, Spiegel …)
+                        </LeftPanelBeginnerChrome>
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="fabets-save-target"
+                        checked={projectSaveTarget === 'assembly'}
+                        onChange={() => setProjectSaveTarget('assembly')}
+                        className="mt-0.5 rounded-full border-slate-300 text-[#2563eb] focus:ring-[#2563eb]"
+                      />
+                      <span>
+                        <span className="font-bold text-slate-800">Baugruppe / Assembly</span>
+                        <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                          {' '}(nur Geometrie + gleiches Vorschaubild in die Gruppen-Library auf diesem Gerät)
+                        </LeftPanelBeginnerChrome>
+                      </span>
+                    </label>
+                  </div>
+                  {projectSaveTarget === 'assembly' && (
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-semibold text-slate-500">Ordner (Gruppen)</label>
+                      <select
+                        value={selectedSubgroupCategoryId}
+                        onChange={(e) => setSelectedSubgroupCategoryId(e.target.value)}
+                        className="w-full rounded border border-slate-200 bg-white p-2 text-xs text-slate-700"
+                      >
+                        {subgroupCategories.map((c) => (
+                          <option key={c.id} value={c.id}>{c.name}</option>
+                        ))}
+                      </select>
+                      {subgroupCategories.length === 0 ? (
+                        <p className="text-[10px] text-amber-700">Zuerst unter <strong>Gruppen</strong> einen Ordner anlegen.</p>
+                      ) : null}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleCommitLibrarySave}
+                    className="w-full bg-[#1e293b] hover:bg-[#334155] text-white p-2.5 rounded-md text-[10px] font-bold tracking-wider transition-colors shadow-sm"
+                  >
+                    MIT VORSCHAUBILD SPEICHERN
+                  </button>
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider pt-1">Szenen-Bibliothek (Demo-Projekte)</h4>
+                  </LeftPanelBeginnerChrome>
+                  {demoProjects.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">Noch keine Szenen gespeichert.</div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-2 max-h-80 overflow-y-auto pr-1">
+                      {demoProjects.map((demo) => (
+                        <div key={demo.id} className="rounded border border-slate-200 bg-slate-50 p-2 flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isAdminUploadsEnabled && fabetsMenuEditorMode) setFabetsMenuEditTarget({ kind: 'demoProject', demo });
+                              else loadDemoProject(demo);
+                            }}
+                            className="w-16 h-16 rounded overflow-hidden border border-[#cbd5e1] bg-white shrink-0"
+                            title={isAdminUploadsEnabled && fabetsMenuEditorMode ? 'Im Menü-Editor öffnen' : `Laden: ${demo.title || 'Unbenannt'}`}
+                          >
+                            <img src={demo.thumbnail} alt={demo.title || 'Demo-Projekt'} className="w-full h-full object-cover" />
+                          </button>
+                          <div className="min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isAdminUploadsEnabled && fabetsMenuEditorMode) setFabetsMenuEditTarget({ kind: 'demoProject', demo });
+                                else loadDemoProject(demo);
+                              }}
+                              className="text-left w-full"
+                            >
+                              <div className="text-xs font-semibold text-slate-800 truncate">{demo.title || 'Unbenanntes Projekt'}</div>
+                              <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                                <div className="text-[10px] text-slate-500 line-clamp-2 whitespace-pre-line">{demo.description || 'Keine Beschreibung'}</div>
+                              </LeftPanelBeginnerChrome>
+                            </button>
+                            <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
+                              <span>{new Date(demo.createdAt || Date.now()).toLocaleDateString('de-CH')}</span>
+                              <button type="button" onClick={() => deleteDemoProject(demo.id)} className="text-rose-600 hover:text-rose-700">Löschen</button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <div className="text-[10px] text-slate-500">
+                      WordPress-Backend speichert Szenen-Projekte serverseitig, wenn konfiguriert. Baugruppen bleiben lokal (IndexedDB).
+                    </div>
+                  </LeftPanelBeginnerChrome>
+                </div>
+
                 <div>
-                  <h3 className="text-xs font-bold text-slate-400 mb-3 uppercase tracking-wider">Export & Reports</h3>
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <h3 className="text-xs font-bold text-slate-400 mb-3 uppercase tracking-wider">Export & Reports</h3>
+                  </LeftPanelBeginnerChrome>
                   <button
                     onClick={generateFullProjectReport}
                     className="flex items-center gap-2 w-full p-3 rounded-md bg-indigo-50 text-indigo-600 hover:bg-indigo-100 transition-colors font-medium text-sm mb-3"
@@ -3443,7 +5884,7 @@ export default function Studio() {
                   <button
                     onClick={handleUSDZExport}
                     disabled={isExporting}
-                    className="w-full bg-white border border-[#e2e8f0] hover:bg-[#f8fafc] text-[#1e293b] p-3 rounded-md text-[10px] font-bold tracking-widest transition-colors shadow-sm disabled:opacity-50"
+                    className="w-full bg-white border border-slate-200 hover:bg-slate-50 text-[#1e293b] p-3 rounded-md text-[10px] font-bold tracking-widest transition-colors shadow-sm disabled:opacity-50"
                   >
                     {isExporting ? 'EXPORT LÄUFT...' : 'Als USDZ exportieren (AR-fähig)'}
                   </button>
@@ -3460,7 +5901,7 @@ export default function Studio() {
                       value={usdzEmail}
                       onChange={(e) => setUsdzEmail(e.target.value)}
                       placeholder="E-Mail fuer USDZ Versand"
-                      className="w-full rounded border border-[#dbe2ea] bg-white p-2 text-xs text-slate-700"
+                      className="w-full rounded border border-slate-200 bg-white p-2 text-xs text-slate-700"
                     />
                     <button
                       onClick={handleUSDZSendByEmail}
@@ -3474,26 +5915,30 @@ export default function Studio() {
                         Bereit zum Versand: <span className="font-semibold">{usdzFileName}</span> ({lastUsdzSizeBytes >= 1024 * 1024 ? `${(lastUsdzSizeBytes / (1024 * 1024)).toFixed(2)} MB` : `${(lastUsdzSizeBytes / 1024).toFixed(1)} KB`})
                       </div>
                     )}
-                    <div className="mt-2 rounded border border-[#dbe2ea] bg-[#f8fafc] p-2 text-[10px] text-slate-600 space-y-1">
+                    <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <div className="mt-2 rounded border border-slate-200 bg-slate-50 p-2 text-[10px] text-slate-600 space-y-1">
                       <div className="font-semibold text-slate-700">AR-Check (iPhone)</div>
                       <div>1) USDZ zuerst in der Dateien-App speichern und von dort öffnen.</div>
                       <div>2) Alternativ über Safari öffnen (Mail-Preview blockiert AR teils).</div>
                       <div>3) iOS und Kamera-Berechtigung prüfen.</div>
                       <div>4) AR-Schalter erscheint nur auf ARKit-fähigen Geräten.</div>
                     </div>
+                    </LeftPanelBeginnerChrome>
                   </div>
                 </div>
 
                 {isAdminUploadsEnabled && (
-                <div className="rounded border border-[#dbe2ea] bg-white p-3 space-y-3">
+                <div className="rounded border border-slate-200 bg-white p-3 space-y-3">
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
                   <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Admin: Prop Upload</h3>
-                  <label className="w-full inline-flex items-center justify-center rounded border border-[#dbe2ea] bg-[#f8fafc] p-2 text-[10px] font-bold tracking-wider text-slate-700 cursor-pointer hover:bg-[#eef2f7]">
+                  </LeftPanelBeginnerChrome>
+                  <label className="w-full inline-flex items-center justify-center rounded border border-slate-200 bg-slate-50 p-2 text-[10px] font-bold tracking-wider text-slate-700 cursor-pointer hover:bg-[#eef2f7]">
                     GLB MODELL HOCHLADEN
                     <input type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json" onChange={handleGlbUpload} className="hidden" />
                   </label>
-                  <div className="group rounded border border-dashed border-[#cbd5e1] p-2 bg-[#f8fafc]">
+                  <div className="group rounded border border-dashed border-[#cbd5e1] p-2 bg-slate-50">
                     <div className="text-[10px] font-semibold text-slate-500 mb-1">Sucherrahmen (Thumbnail)</div>
-                    <div className="w-full aspect-square bg-white rounded border border-[#dbe2ea] overflow-hidden flex items-center justify-center relative">
+                    <div className="w-full aspect-square bg-white rounded border border-slate-200 overflow-hidden flex items-center justify-center relative">
                       {userModelUrl ? (
                         <>
                           <Canvas
@@ -3502,66 +5947,73 @@ export default function Studio() {
                             onCreated={({ gl }) => { thumbPreviewCanvasRef.current = gl.domElement; }}
                           >
                             <color attach="background" args={['#f8fafc']} />
-                            <PerspectiveCamera makeDefault position={[0, 0, 2.6]} fov={50} />
+                            <OrthographicCamera makeDefault position={[0, 0, 2.6]} near={0.001} far={200} />
                             <Suspense fallback={null}>
-                              <UserModelPreview modelUrl={userModelUrl} isCapturing={isThumbCaptureBusy} transformMode={transformMode} />
+                              <UserModelPreview modelUrl={userModelUrl} isCapturing={isThumbCaptureBusy} transformMode={transformMode} previewLight={propPreviewLight} previewLightYaw={propPreviewLightYaw} />
                             </Suspense>
                           </Canvas>
                           <div className="pointer-events-none absolute inset-0 border border-[#94a3b8]/60" />
-                          <div className="pointer-events-none absolute left-1/2 top-2 bottom-2 w-px bg-[#64748b]/35 -translate-x-1/2" />
-                          <div className="pointer-events-none absolute top-1/2 left-2 right-2 h-px bg-[#64748b]/35 -translate-y-1/2" />
                         </>
                       ) : userModelThumbUrl ? (
                         <img src={userModelThumbUrl} alt="Prop Thumbnail" className="w-full h-full object-cover" />
                       ) : (
-                        <span className="text-[10px] text-slate-400">GLB laden, dann Sucherbild erzeugen</span>
+                        <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                          <span className="text-[10px] text-slate-400">GLB laden, dann Sucherbild erzeugen</span>
+                        </LeftPanelBeginnerChrome>
                       )}
                     </div>
-                    <div className="mt-2 grid grid-cols-3 gap-1.5">
-                      <button
-                        onClick={() => setTransformMode('translate')}
-                        disabled={!userModelUrl}
-                        className={`px-2 py-1 rounded border text-[10px] font-semibold ${transformMode === 'translate' ? 'border-[#0ea5e9] bg-[#eff6ff] text-[#0284c7]' : 'border-[#dbe2ea] text-slate-600'} disabled:opacity-40`}
-                      >
-                        Move
-                      </button>
-                      <button
-                        onClick={() => setTransformMode('rotate')}
-                        disabled={!userModelUrl}
-                        className={`px-2 py-1 rounded border text-[10px] font-semibold ${transformMode === 'rotate' ? 'border-[#0ea5e9] bg-[#eff6ff] text-[#0284c7]' : 'border-[#dbe2ea] text-slate-600'} disabled:opacity-40`}
-                      >
-                        Rotate
-                      </button>
-                      <button
-                        onClick={() => setTransformMode('scale')}
-                        disabled={!userModelUrl}
-                        className={`px-2 py-1 rounded border text-[10px] font-semibold ${transformMode === 'scale' ? 'border-[#0ea5e9] bg-[#eff6ff] text-[#0284c7]' : 'border-[#dbe2ea] text-slate-600'} disabled:opacity-40`}
-                      >
-                        Scale
-                      </button>
+                    <div className="mt-2">
+                      <label className="text-[11px] text-slate-600 flex items-center justify-between">
+                        <span>Sucher-Licht</span>
+                        <span>{propPreviewLight.toFixed(1)}</span>
+                      </label>
+                      <input
+                        type="range"
+                        min="0.4"
+                        max="2.5"
+                        step="0.1"
+                        value={propPreviewLight}
+                        onChange={(e) => setPropPreviewLight(Number(e.target.value))}
+                        className="w-full accent-[#0ea5e9]"
+                      />
+                    </div>
+                    <div className="mt-2">
+                      <label className="text-[11px] text-slate-600 flex items-center justify-between">
+                        <span>Licht-Rotation</span>
+                        <span>{Math.round(propPreviewLightYaw)}°</span>
+                      </label>
+                      <input
+                        type="range"
+                        min="-180"
+                        max="180"
+                        step="1"
+                        value={propPreviewLightYaw}
+                        onChange={(e) => setPropPreviewLightYaw(Number(e.target.value))}
+                        className="w-full accent-[#0ea5e9]"
+                      />
                     </div>
                     <button
                       onClick={handleGenerateThumbnailFromPreview}
                       disabled={!userModelUrl || isThumbCaptureBusy}
-                      className="mt-2 w-full px-2.5 py-2 rounded border border-[#dbe2ea] bg-white text-[10px] font-bold tracking-wide text-slate-700 hover:text-[#0ea5e9] disabled:opacity-40"
+                      className="mt-2 w-full px-2.5 py-2 rounded border border-slate-200 bg-white text-[10px] font-bold tracking-wide text-slate-700 hover:text-[#0ea5e9] disabled:opacity-40"
                     >
                       {isThumbCaptureBusy ? 'ERZEUGE THUMBNAIL...' : 'VORSCHAUBILD AUS SUCHER ERZEUGEN'}
                     </button>
-                    <div className="mt-3 rounded border border-[#dbe2ea] bg-white p-3 space-y-2">
+                    <div className="mt-3 rounded border border-slate-200 bg-white p-3 space-y-2">
                       <div className="text-xs font-semibold text-slate-700">Kommentar-Maske</div>
                       <textarea
                         value={propMetaForm.description}
                         onChange={(e) => setPropMetaForm((prev) => ({ ...prev, description: e.target.value }))}
                         placeholder="Kurzbeschreibung"
                         rows={3}
-                        className="w-full rounded border border-[#dbe2ea] bg-white p-2 text-sm text-slate-700 resize-y"
+                        className="w-full rounded border border-slate-200 bg-white p-2 text-sm text-slate-700 resize-y"
                       />
                       <input
                         type="text"
                         value={propMetaForm.source}
                         onChange={(e) => setPropMetaForm((prev) => ({ ...prev, source: e.target.value }))}
                         placeholder="Bezugsadresse / Anbieter"
-                        className="w-full rounded border border-[#dbe2ea] bg-white p-2 text-sm text-slate-700"
+                        className="w-full rounded border border-slate-200 bg-white p-2 text-sm text-slate-700"
                       />
                       <div className="grid grid-cols-3 gap-2">
                         <input
@@ -3569,14 +6021,14 @@ export default function Studio() {
                           value={propMetaForm.price}
                           onChange={(e) => setPropMetaForm((prev) => ({ ...prev, price: e.target.value }))}
                           placeholder="Preis"
-                          className="col-span-2 rounded border border-[#dbe2ea] bg-white p-2 text-sm text-slate-700"
+                          className="col-span-2 rounded border border-slate-200 bg-white p-2 text-sm text-slate-700"
                         />
                         <input
                           type="text"
                           value={propMetaForm.currency}
                           onChange={(e) => setPropMetaForm((prev) => ({ ...prev, currency: e.target.value }))}
                           placeholder="Währung"
-                          className="rounded border border-[#dbe2ea] bg-white p-2 text-sm text-slate-700"
+                          className="rounded border border-slate-200 bg-white p-2 text-sm text-slate-700"
                         />
                       </div>
                       <input
@@ -3584,11 +6036,15 @@ export default function Studio() {
                         value={propMetaForm.link}
                         onChange={(e) => setPropMetaForm((prev) => ({ ...prev, link: e.target.value }))}
                         placeholder="Link (optional)"
-                        className="w-full rounded border border-[#dbe2ea] bg-white p-2 text-sm text-slate-700"
+                        className="w-full rounded border border-slate-200 bg-white p-2 text-sm text-slate-700"
                       />
                     </div>
-                    <div className="mt-3 rounded border border-[#dbe2ea] bg-white p-3 text-sm text-slate-700 whitespace-pre-line min-h-[120px] max-h-56 overflow-y-auto">
-                      {formatPropInfoText(propMetaForm) || 'Kommentarausgabe: nur ausgefüllte Felder werden übernommen.'}
+                    <div className="mt-3 rounded border border-slate-200 bg-white p-3 text-sm text-slate-700 whitespace-pre-line min-h-[120px] max-h-56 overflow-y-auto">
+                      {formatPropInfoText(propMetaForm) || (
+                        <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                          <span className="text-slate-400">Kommentarausgabe: nur ausgefüllte Felder werden übernommen.</span>
+                        </LeftPanelBeginnerChrome>
+                      )}
                     </div>
                   </div>
                   <button
@@ -3596,16 +6052,25 @@ export default function Studio() {
                     disabled={!userModelUrl || !userModelThumbUrl}
                     className="w-full bg-[#1e293b] hover:bg-[#334155] text-white p-2.5 rounded-md text-[10px] font-bold tracking-wider transition-colors shadow-sm disabled:opacity-40"
                   >
-                    IN PROP-BIBLIOTHEK SPEICHERN
+                    AUF WORDPRESS VERÖFFENTLICHEN (API-KEY)
                   </button>
-                  {wpSaveMessage && <div className="text-[10px] text-slate-500">{wpSaveMessage}</div>}
+                  <div className={`rounded border p-2 text-[10px] ${userModelUrl && userModelThumbUrl ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-amber-200 bg-amber-50 text-amber-700'}`}>
+                    {userModelUrl && userModelThumbUrl
+                      ? 'Bereit: Sie können das Prop jetzt speichern.'
+                      : showLeftPanelTutorial
+                        ? 'Noch nicht bereit: 1) GLB laden, 2) Sucherbild erzeugen.'
+                        : 'Ausstehend (GLB + Thumbnail).'}
+                  </div>
+                  {wpSaveMessage && <div className={`text-[10px] font-semibold ${String(wpSaveMessage).startsWith('Fehler:') ? 'text-rose-600' : 'text-emerald-600'}`}>{wpSaveMessage}</div>}
                 </div>
                 )}
 
                 <div className="h-px bg-slate-200 w-full"></div>
 
                 <div>
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
                   <h3 className="text-xs font-bold text-slate-400 mb-3 uppercase tracking-wider">Umgebung & HDRI</h3>
+                  </LeftPanelBeginnerChrome>
                   <div className="space-y-4 text-sm">
                     <label className="flex items-center gap-2 cursor-pointer">
                       <input type="checkbox" checked={showGrid} onChange={(e) => setShowGrid(e.target.checked)} className="rounded text-indigo-500 focus:ring-indigo-500" />
@@ -3624,7 +6089,7 @@ export default function Studio() {
 
                     <div className="space-y-1">
                       <label>Beleuchtung (HDRI):</label>
-                      <select value={hdri} onChange={(e) => setHdri(e.target.value)} className="w-full rounded border border-[#dbe2ea] bg-white p-2 text-slate-700">
+                      <select value={hdri} onChange={(e) => setHdri(e.target.value)} className="w-full rounded border border-slate-200 bg-white p-2 text-slate-700">
                         <option value="city">City (Standard)</option>
                         <option value="sunset">Sunset</option>
                         <option value="dawn">Dawn</option>
@@ -3640,10 +6105,26 @@ export default function Studio() {
 
                     <div className="space-y-1">
                       <div className="flex justify-between">
-                        <span>HDRI Helligkeit</span>
-                        <span className="text-slate-400">{envIntensity.toFixed(1)}</span>
+                        <span>HDRI Umwelt (IBL-Stärke)</span>
+                        <span className="text-slate-400">{envIntensity.toFixed(2)}</span>
                       </div>
-                      <input type="range" min="0" max="2" step="0.1" value={envIntensity} onChange={(e) => setEnvIntensity(parseFloat(e.target.value))} className="w-full accent-indigo-500" />
+                      <input type="range" min="0" max="3" step="0.05" value={envIntensity} onChange={(e) => setEnvIntensity(parseFloat(e.target.value))} className="w-full accent-indigo-500" />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between">
+                        <span>Boden ↔ Modell (Foto-Fit)</span>
+                        <span className="text-slate-400">{(floorOffset * 1000).toFixed(0)} mm</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="-0.12"
+                        max="0.12"
+                        step="0.005"
+                        value={floorOffset}
+                        onChange={(e) => setFloorOffset(parseFloat(e.target.value))}
+                        className="w-full accent-indigo-500"
+                      />
                     </div>
 
                     <div className="space-y-1">
@@ -3656,8 +6137,10 @@ export default function Studio() {
                   </div>
                 </div>
 
-                <div className="rounded border border-[#dbe2ea] bg-white p-3 space-y-3">
+                <div className="rounded border border-slate-200 bg-white p-3 space-y-3">
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
                   <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">Metavolumen Demo</div>
+                  </LeftPanelBeginnerChrome>
                   <label className="flex items-center gap-2 text-xs text-slate-700">
                     <input
                       type="checkbox"
@@ -3705,11 +6188,183 @@ export default function Studio() {
               </div>
             )}
 
+            {activeTab === TABS.GROUPS && (
+              <div className="flex flex-col gap-4 text-slate-700">
+                <div className="rounded border border-slate-200 bg-white p-3 space-y-3">
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Baugruppen</h3>
+                  <p className="text-[10px] text-slate-500 leading-snug">
+                    <strong className="text-slate-600">Gesamte Szene oder Szenen-Projekt:</strong> unter <strong className="text-slate-600">Projects → Szene speichern</strong> („Baugruppe / Assembly“) mit Vorschaubild ablegen.
+                    {' '}
+                    <strong className="text-slate-600">Teilmenge:</strong> bei diesem Tab in der Szene Voxel anklicken (Shift = mehrere); es werden automatisch Objekte im Umkreis mit erfasst (ohne Mannikin, Stativ, Palette). Klick auf leeren Boden löscht die Auswahl.
+                  </p>
+                  </LeftPanelBeginnerChrome>
+                  <div className="text-[10px] text-slate-600">
+                    <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                      Auswahl (Tab Gruppen aktiv):{' '}
+                    </LeftPanelBeginnerChrome>
+                    <span className={`font-semibold ${selectedVoxels.length ? 'text-sky-600' : 'text-slate-800'}`}>{selectedVoxels.length}</span> Voxel
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold text-slate-500">Neue Untergruppe (Ordner)</label>
+                    <div className="flex gap-1">
+                      <input
+                        type="text"
+                        value={newSubgroupCategoryName}
+                        onChange={(e) => setNewSubgroupCategoryName(e.target.value)}
+                        placeholder="z. B. Untergestell, Rücken, Portal"
+                        className="flex-1 min-w-0 rounded border border-slate-200 bg-white p-2 text-xs text-slate-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddSubgroupCategory}
+                        className="shrink-0 rounded border border-[#0ea5e9] bg-[#e0f2fe] px-2 py-2 text-[10px] font-bold text-[#0369a1] hover:bg-[#bae6fd]"
+                      >
+                        Anlegen
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold text-slate-500">Speichern unter</label>
+                    <select
+                      value={selectedSubgroupCategoryId}
+                      onChange={(e) => setSelectedSubgroupCategoryId(e.target.value)}
+                      className="w-full rounded border border-slate-200 bg-white p-2 text-xs text-slate-700"
+                    >
+                      {subgroupCategories.map((c) => (
+                        <option key={c.id} value={c.id}>{c.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold text-slate-500">Modulname</label>
+                    <input
+                      type="text"
+                      value={newSubgroupModuleName}
+                      onChange={(e) => setNewSubgroupModuleName(e.target.value)}
+                      placeholder="z. B. Rückenlehne hoch, Türbogen"
+                      className="w-full rounded border border-slate-200 bg-white p-2 text-xs text-slate-700"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSaveSelectedAsSubgroupModule}
+                    disabled={!selectedVoxels.length}
+                    className="w-full rounded-md bg-[#1e293b] py-2.5 text-[10px] font-bold tracking-wider text-white shadow-sm hover:bg-[#334155] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    NUR AUSWAHL + UMKREIS SPEICHERN
+                  </button>
+                </div>
+
+                <div className="rounded border border-slate-200 bg-white p-3 space-y-3">
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Gespeicherte Module</h3>
+                  </LeftPanelBeginnerChrome>
+                  {subgroupCategories.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">Noch keine Untergruppen.</div>
+                  ) : (
+                    <div className="max-h-[min(52vh,28rem)] space-y-4 overflow-y-auto pr-1">
+                      {subgroupCategories.map((cat) => {
+                        const mods = subgroupModulesByCategory.get(cat.id) || [];
+                        return (
+                          <div key={cat.id} className="rounded border border-slate-200 bg-slate-50 p-2">
+                            <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-2">
+                              <div
+                              className={`min-w-0 text-xs font-bold text-slate-800 ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'cursor-pointer rounded px-1 py-0.5 ring-1 ring-violet-200/90 hover:bg-violet-50' : ''}`}
+                              onClick={() => {
+                                if (isAdminUploadsEnabled && fabetsMenuEditorMode) setFabetsMenuEditTarget({ kind: 'subgroupCat', cat });
+                              }}
+                              role={isAdminUploadsEnabled && fabetsMenuEditorMode ? 'button' : undefined}
+                              onKeyDown={
+                                isAdminUploadsEnabled && fabetsMenuEditorMode
+                                  ? (e) => {
+                                      if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        setFabetsMenuEditTarget({ kind: 'subgroupCat', cat });
+                                      }
+                                    }
+                                  : undefined
+                              }
+                              tabIndex={isAdminUploadsEnabled && fabetsMenuEditorMode ? 0 : undefined}
+                            >
+                              {cat.name}
+                            </div>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSubgroupCategory(cat.id)}
+                                className="shrink-0 text-[10px] text-rose-600 hover:text-rose-700"
+                                title="Untergruppe und alle Module darin löschen"
+                              >
+                                Löschen
+                              </button>
+                            </div>
+                            {mods.length === 0 ? (
+                              <div className="pt-2 text-[10px] text-slate-500">Noch keine Module.</div>
+                            ) : (
+                              <ul className="mt-2 space-y-2">
+                                {mods.map((mod) => (
+                                  <li
+                                    key={mod.id}
+                                    className={`flex flex-wrap items-center gap-2 rounded border border-white bg-white/80 p-2 text-[11px] ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'cursor-pointer hover:ring-1 hover:ring-violet-200' : ''}`}
+                                    onClick={(e) => {
+                                      if (!isAdminUploadsEnabled || !fabetsMenuEditorMode) return;
+                                      if (e.target.closest('button')) return;
+                                      setFabetsMenuEditTarget({ kind: 'subgroupMod', mod });
+                                    }}
+                                  >
+                                    {mod.thumbnail ? (
+                                      <div className="h-12 w-12 shrink-0 overflow-hidden rounded border border-slate-200 bg-slate-100">
+                                        <img src={mod.thumbnail} alt="" className="h-full w-full object-cover" />
+                                      </div>
+                                    ) : (
+                                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded border border-dashed border-[#cbd5e1] bg-slate-50 text-[9px] text-slate-400">—</div>
+                                    )}
+                                    <span className="min-w-0 flex-1 font-medium text-slate-800 inline-flex flex-wrap items-center gap-1">
+                                      {mod.name}
+                                      {mod.fullScene ? (
+                                        <span className="rounded bg-sky-100 px-1 py-px text-[9px] font-bold uppercase tracking-wide text-sky-800 border border-sky-200">Szene</span>
+                                      ) : null}
+                                    </span>
+                                    <span className="text-[10px] text-slate-400 whitespace-nowrap" title="Voxel · 3D-Modelle · Szene-Props · Rohre">
+                                      {mod.voxels?.length ?? 0}·{mod.sceneModels?.length ?? 0}·{mod.sceneProps?.length ?? 0}·{mod.pipeRuns?.length ?? 0}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleInsertSubgroupModule(mod)}
+                                      className="rounded border border-[#0ea5e9] bg-[#e0f2fe] px-2 py-1 text-[10px] font-semibold text-[#0369a1] hover:bg-[#bae6fd]"
+                                    >
+                                      Einfügen
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteSubgroupModule(mod.id)}
+                                      className="rounded border border-rose-200 px-2 py-1 text-[10px] text-rose-600 hover:bg-rose-50"
+                                    >
+                                      Entfernen
+                                    </button>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                  <p className="text-[9px] text-slate-500 leading-snug">
+                    Einfügen: alle Teile erhalten neue IDs, Positionen wie beim Speichern. Zahlen: Voxel · 3D-Modelle · Props · Rohre. Liegt etwas knapp außerhalb des Rahmens, Voxelauswahl erweitern oder Abstand verringern.
+                  </p>
+                  </LeftPanelBeginnerChrome>
+                </div>
+              </div>
+            )}
+
             {activeTab === TABS.MATERIALS && (
               <>
                 {isAdminUploadsEnabled && (
                   <div className="mb-4">
-                    <label className="w-full inline-flex items-center justify-center rounded border border-[#dbe2ea] bg-white p-2 text-[10px] font-bold tracking-wider text-slate-700 cursor-pointer hover:bg-[#f8fafc]">
+                    <label className="w-full inline-flex items-center justify-center rounded border border-slate-200 bg-white p-2 text-[10px] font-bold tracking-wider text-slate-700 cursor-pointer hover:bg-slate-50">
                       FOTO/RELIEF-TEXTUR HOCHLADEN
                       <input type="file" accept="image/*" onChange={handleMaterialImageUpload} className="hidden" />
                     </label>
@@ -3724,26 +6379,41 @@ export default function Studio() {
                         setAppMode(APP_MODES.PAINT);
                       }}
                       title={swatch.type === 'clear' ? 'Entfaerben' : swatch.color}
-                      className={`w-full h-10 rounded border ${activeColor === swatch.id ? 'border-[#0f172a] scale-[1.02]' : 'border-[#dbe2ea]'}`}
+                      className={`w-full h-10 rounded border ${activeColor === swatch.id ? 'border-[var(--fabets-primary)] scale-[1.02]' : 'border-slate-200'}`}
                       style={swatch.type !== 'clear' ? { backgroundColor: swatch.color } : { backgroundColor: '#ffffff' }}
                     >
                       {swatch.type === 'clear' ? 'X' : ''}
                     </button>
                   ))}
                 </div>
+                <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                <p className="text-[10px] text-slate-500 leading-snug mb-2">
+                  GLB-Bibliotheksteile: Kachel wählen, dann auf eine Fläche mit Blender-Namen <strong className="text-slate-600">FabetsUV_…</strong> klicken (oder Custom Property <code className="text-[9px]">fabets_uv_paint</code>). Sonst wie gewohnt Voxelflächen anklicken.
+                </p>
+                </LeftPanelBeginnerChrome>
                 <div className="space-y-3">
                   {Object.entries(groupedMaterials).map(([catName, items]) => (
                     <div key={catName} className="grid grid-cols-2 gap-3">
                       {items.map((item) => (
                         <button
                           key={item.id}
+                          type="button"
                           onClick={() => {
+                            if (isAdminUploadsEnabled && fabetsMenuEditorMode) {
+                              const tid = item.textureCategoryId;
+                              setFabetsMenuEditTarget(
+                                tid != null
+                                  ? { kind: 'material', source: 'texture', item, categoryId: tid }
+                                  : { kind: 'material', source: 'catalog', item },
+                              );
+                              return;
+                            }
                             setSelectedMaterial(item.id);
                             setActiveColor(null);
                             setAppMode(APP_MODES.STRUCTURE);
                           }}
-                          className={`aspect-square rounded overflow-hidden border-2 transition-colors ${selectedMaterial === item.id ? 'border-[#0f172a]' : 'border-[#dbe2ea] hover:border-[#94a3b8]'}`}
-                          title={item.name}
+                          className={`aspect-square rounded overflow-hidden border-2 transition-colors ${selectedMaterial === item.id ? 'border-[var(--fabets-primary)]' : 'border-slate-200 hover:border-slate-400'} ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'ring-1 ring-violet-200/80' : ''}`}
+                          title={isAdminUploadsEnabled && fabetsMenuEditorMode ? `${item.name} (Menü-Editor)` : item.name}
                         >
                           {item.thumb ? (
                             <img src={resolveTextureSrc(item.thumb)} alt={item.name} className="w-full h-full object-cover" />
@@ -3760,73 +6430,305 @@ export default function Studio() {
 
             {activeTab === TABS.PROPS && (
               <>
-                <div className="grid grid-cols-2 gap-4">
-                  <button onClick={() => { setActiveTool(TOOLS.BUILD); setActiveMenuProp('Basis-Träger (Voxel)'); setSourceMenuId(null); }} title="Basis-Träger (Voxel)" draggable={false} onDragStart={(e) => e.preventDefault()} className={`aspect-square rounded overflow-hidden border-2 flex items-center justify-center transition-colors ${activeTool === TOOLS.BUILD ? 'border-[#00eeff] bg-[#00eeff]/5 text-[#00eeff]' : 'border-white/10 bg-[#2a2a2a] text-gray-400 hover:border-[#00eeff]/50 hover:text-white'}`}>
-                    <Box size={40} />
-                  </button>
-                  <button onClick={() => { setActiveTool(TOOLS.CORE); setActiveMenuProp('Core-Modul (Innen)'); setSourceMenuId(null); }} title="Core-Modul (Innen)" draggable={false} onDragStart={(e) => e.preventDefault()} className={`aspect-square rounded overflow-hidden border-2 flex items-center justify-center transition-colors ${activeTool === TOOLS.CORE ? 'border-[#00eeff] bg-[#00eeff]/5 text-[#00eeff]' : 'border-white/10 bg-[#2a2a2a] text-gray-400 hover:border-[#00eeff]/50 hover:text-white'}`}>
-                    <CircleDot size={40} />
+                <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                  <h4 className="text-[10px] font-bold tracking-wider text-slate-500 uppercase">Eigenes GLB (lokal)</h4>
+                  </LeftPanelBeginnerChrome>
+                  <label className="w-full inline-flex items-center justify-center rounded border border-slate-300 bg-white p-2 text-[10px] font-bold tracking-wider text-slate-700 cursor-pointer hover:bg-[#f1f5f9]">
+                    GLB / GLTF wählen
+                    <input
+                      type="file"
+                      accept=".glb,.gltf,model/gltf-binary,model/gltf+json,application/octet-stream"
+                      onChange={handleGlbUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  {userModelUrl && userFile ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        addSceneModelAndStartDrag(userModelUrl, null, null);
+                        setWpSaveMessage('GLB aktiv: Voxel-Andockfläche anvisieren und klicken (kein WordPress nötig).');
+                      }}
+                      className="w-full rounded-md border border-[#0ea5e9] bg-[#e0f2fe] py-2 text-[11px] font-semibold text-[#0369a1] hover:bg-[#bae6fd]"
+                    >
+                      In Szene platzieren (Voxel-Snap)
+                    </button>
+                  ) : null}
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                  <p className="text-[9px] text-slate-500 leading-snug">
+                    Unabhängig vom Projects-Admin: Datei wählen und direkt platzieren. Für die Galerie „Lokale Props“ (mit Thumbnail) weiter unter Projects speichern oder nach WP-Veröffentlichen – gespeicherte Teile bleiben auf diesem Rechner in IndexedDB.
+                  </p>
+                  </LeftPanelBeginnerChrome>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const path = `${process.env.PUBLIC_URL || ''}/panel.glb`;
+                      const abs = typeof window !== 'undefined' ? new URL(path, window.location.href).href : path;
+                      addSceneModelAndStartDrag(abs, 'Panel (Beispiel)', 'panel-glb-public');
+                      setWpSaveMessage('panel.glb aus public/ — Tab Materials: Kachel wählen, dann eine FabetsUV-…-Fläche antippen.');
+                    }}
+                    className="w-full rounded-md border border-dashed border-[#94a3b8] bg-white py-2 text-[10px] font-semibold text-slate-600 hover:border-[#64748b] hover:bg-slate-50"
+                  >
+                    panel.glb (public/) platzieren
                   </button>
                 </div>
-
-                <PartLibrary
-                  apiBaseUrl={wpApiBaseUrl}
-                  refreshTrigger={libraryRefreshTrigger}
-                  activePartId={sourceMenuId}
-                />
+                <div className="relative max-w-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isAdminUploadsEnabled && fabetsMenuEditorMode) {
+                        setFabetsMenuEditTarget({
+                          kind: 'voxelBuild',
+                          current: voxelBuildMenu,
+                          defaults: DEFAULT_VOXEL_BUILD_MENU,
+                        });
+                        return;
+                      }
+                      setAppMode(APP_MODES.PROPS);
+                      setActiveTool(TOOLS.BUILD);
+                      setActiveMenuProp(voxelBuildMenu.title);
+                      setSourceMenuId(null);
+                    }}
+                    title={
+                      isAdminUploadsEnabled && fabetsMenuEditorMode
+                        ? 'Menü-Editor: Voxel-Kachel'
+                        : 'Neue Voxel im 75mm-Raster ziehen'
+                    }
+                    draggable={false}
+                    onDragStart={(e) => e.preventDefault()}
+                    className={`relative flex w-full items-center justify-center overflow-hidden rounded-lg border-2 bg-white p-2 transition-colors aspect-[4/3] ${activeTool === TOOLS.BUILD ? 'border-[#00eeff] ring-2 ring-[#00eeff]/20' : 'border-slate-200 hover:border-[#94a3b8]'} ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'ring-1 ring-violet-200/90' : ''}`}
+                  >
+                    <img
+                      src={resolveTextureSrc(voxelBuildMenu.thumb)}
+                      alt=""
+                      className="max-h-full max-w-full object-contain"
+                      draggable={false}
+                    />
+                  </button>
+                  <PropInfoBadge
+                    onOpen={() => setPropLibraryHoverDetail({
+                      title: voxelBuildMenu.title,
+                      body: voxelBuildMenu.body,
+                      thumbnail: resolveTextureSrc(voxelBuildMenu.thumb),
+                    })}
+                  />
+                </div>
+                <div className="relative mt-3">
+                  <PropInfoBadge
+                    onOpen={() => setPropLibraryHoverDetail({ ...PROPS_SCENE_INFO.pipeRun })}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTool(TOOLS.PIPE_RUN);
+                      setActiveMenuProp('Rohr 1″ (Bibliothek)');
+                      setSourceMenuId(null);
+                      setPipeRunPropPick({ a: null, b: null });
+                      setAppMode(APP_MODES.PROPS);
+                    }}
+                    draggable={false}
+                    onDragStart={(e) => e.preventDefault()}
+                    title="Rohr zwischen zwei Bibliotheks-Teilen"
+                    className={`w-full flex items-center justify-center gap-2 rounded-lg border py-2.5 px-2 text-[11px] font-semibold transition-colors ${activeTool === TOOLS.PIPE_RUN ? 'border-orange-400 bg-orange-500/15 text-orange-200' : 'border-white/15 bg-[#2a2a2a] text-gray-300 hover:border-orange-400/50 hover:text-white'}`}
+                  >
+                    <Link2 size={18} />
+                    Rohr 1″ (nur Bibliotheks-Teile)
+                  </button>
+                </div>
+                {activeTool === TOOLS.PIPE_RUN && (
+                  <div className="mt-1.5 space-y-2 text-[10px] text-slate-400 leading-snug px-0.5">
+                    <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <p>
+                      Zwei <strong className="text-slate-200">platzierte</strong> Bauteile aus <strong className="text-slate-200">3D-Bauteile</strong> nacheinander antippen (orange markiert), dann <strong className="text-slate-200">Verbinden</strong>.
+                      Nicht verfügbar: Mannikin, Spot, Palette, Voxel, Prüfgewicht, GLB nur per Drag-and-Drop (ohne Menü).
+                    </p>
+                    <p className="text-slate-500">
+                      Dasselbe Teil erneut antippen: Auswahl löschen. Ältere Szenen: Teile einmal neu aus dem Menü platzieren, damit die Rohrfunktion greift.
+                    </p>
+                    </LeftPanelBeginnerChrome>
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={commitPipeRunBetweenLibraryParts}
+                        disabled={!pipeRunPropPick.a || !pipeRunPropPick.b}
+                        className="px-2.5 py-1 rounded border border-orange-500/60 bg-orange-600/25 text-orange-100 font-semibold disabled:opacity-35 disabled:cursor-not-allowed hover:bg-orange-600/40"
+                      >
+                        Verbinden
+                      </button>
+                      <button
+                        type="button"
+                        onClick={clearPipeRunPropSelection}
+                        className="px-2 py-1 rounded border border-white/15 text-slate-400 hover:text-slate-200"
+                      >
+                        Auswahl löschen
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {customLibraryParts.length > 0 && (
-                  <div className="mt-4 pt-4 border-t border-[#e2e8f0]">
-                    <h4 className="text-[10px] font-bold tracking-wider text-slate-500 mb-2">LOKALE PROPS</h4>
+                  <div className="mt-4 pt-4 border-t border-slate-200">
+                    <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <h4 className="text-[10px] font-bold tracking-wider text-slate-500 mb-2">LOKALE PROPS (DIESES GERÄT)</h4>
+                    <p className="text-[10px] text-slate-500 mb-2">
+                      Einträge mit GLB-Datei werden <strong className="text-slate-600">auf diesem Gerät in IndexedDB</strong> gespeichert und bleiben nach Browser-Neustart erhalten (ohne WordPress).
+                      Über Projects → Admin kannst du zusätzlich ein Vorschaubild erzeugen und nach WP veröffentlichen.
+                    </p>
+                    </LeftPanelBeginnerChrome>
                     <div className="grid grid-cols-2 gap-3">
                       {customLibraryParts.map((part) => (
                         <button
                           key={part.id}
-                          onClick={() => handleAddCustomPartToScene(part)}
-                          className={`rounded border p-1 text-left group ${String(sourceMenuId) === String(part.id) ? 'border-cyan-300 ring-2 ring-cyan-200/70' : 'border-[#dbe2ea] hover:border-[#94a3b8]'}`}
-                          title={part.name}
+                          type="button"
+                          onClick={() => {
+                            if (isAdminUploadsEnabled && fabetsMenuEditorMode) {
+                              setFabetsMenuEditTarget({ kind: 'localPart', part });
+                              return;
+                            }
+                            handleAddCustomPartToScene(part);
+                          }}
+                          className={`relative rounded border p-1 text-left group ${String(sourceMenuId) === String(part.id) ? 'border-cyan-300 ring-2 ring-cyan-200/70' : isAdminUploadsEnabled && fabetsMenuEditorMode ? 'border-violet-300/70 hover:border-violet-400' : 'border-slate-200 hover:border-[#94a3b8]'}`}
+                          aria-label={part.name}
                         >
-                          <div className="aspect-square rounded overflow-hidden bg-[#f8fafc] relative">
-                            <img src={part.thumbnail || '/default-part.jpg'} alt={part.name} className="w-full h-full object-cover" />
-                            {part.infoText && (
-                              <div className="absolute inset-0 bg-black/70 text-white p-1.5 text-[9px] leading-tight whitespace-pre-line opacity-0 group-hover:opacity-100 transition-opacity overflow-y-auto">
-                                {part.infoText}
-                              </div>
-                            )}
+                          <PropInfoBadge
+                            compact
+                            onOpen={() => setPropLibraryHoverDetail({
+                              title: part.name || 'Lokales Prop',
+                              body: String(part.infoText || '').trim() || 'Keine Beschreibung hinterlegt.',
+                              thumbnail: part.thumbnail || '/default-part.jpg',
+                            })}
+                          />
+                          <div className="aspect-square rounded overflow-hidden bg-slate-50 relative">
+                            <img src={part.thumbnail || '/default-part.jpg'} alt="" className="w-full h-full object-cover" />
+                            <div className="pointer-events-none absolute inset-0 rounded opacity-0 ring-2 ring-sky-400/0 transition-opacity duration-150 group-hover:opacity-100 group-hover:ring-sky-500/55" />
                           </div>
-                          <div className="mt-1 text-[10px] text-slate-600 truncate">{part.name}</div>
                         </button>
                       ))}
                     </div>
                   </div>
                 )}
 
-                <div className="grid grid-cols-3 gap-3 mt-4 pt-4 border-t border-[#e2e8f0]">
-                  <button onClick={() => { setActiveTool(TOOLS.PLACE_MANNNIKIN); setActiveMenuProp('1.80m Mannikin'); setSourceMenuId(null); }} title="1.80m Mannikin (Referenz)" draggable={false} onDragStart={(e) => e.preventDefault()} className={`h-14 rounded border flex items-center justify-center transition-colors ${activeTool === TOOLS.PLACE_MANNNIKIN ? 'border-[#2563eb] bg-[#eff6ff] text-[#2563eb]' : 'border-[#dbe2ea] bg-white text-[#94a3b8] hover:border-[#94a3b8] hover:text-[#334155]'}`}>
-                    <UserRound size={22} />
-                  </button>
-                  <button onClick={() => { setActiveTool(TOOLS.PLACE_TRIPOD); setActiveMenuProp('Studio Spot'); setSourceMenuId(null); }} title="Studio Spot (Beleuchtung)" draggable={false} onDragStart={(e) => e.preventDefault()} className={`h-14 rounded border flex items-center justify-center transition-colors ${activeTool === TOOLS.PLACE_TRIPOD ? 'border-[#2563eb] bg-[#eff6ff] text-[#2563eb]' : 'border-[#dbe2ea] bg-white text-[#94a3b8] hover:border-[#94a3b8] hover:text-[#334155]'}`}>
-                    <Lamp size={22} />
-                  </button>
-                  <button onClick={() => { setAppMode(APP_MODES.PROPS); setIsStaticsActive(true); setActiveTool(TOOLS.PLACE_WEIGHT); setActiveMenuProp('Prüfgewicht'); setSourceMenuId(null); }} title="Statik-Prüfgewicht" draggable={false} onDragStart={(e) => e.preventDefault()} className={`aspect-square rounded overflow-hidden border-2 flex items-center justify-center transition-colors ${activeTool === TOOLS.PLACE_WEIGHT ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#ef4444]' : 'border-white/10 bg-[#2a2a2a] text-gray-400 hover:border-[#ef4444]/50 hover:text-white'}`}>
-                    <Anchor size={32} />
-                  </button>
-                  <button onClick={applyAiBracing} title="KI-Verstärkung (Experimentell)" className="p-2.5 rounded bg-[#1e293b] hover:bg-[#1e293b]/80 text-[#84cc16]">
-                    <WandSparkles size={20} />
-                  </button>
-                  <button onClick={applyAiOptimization} title="KI-Materialoptimierung (Redundanzen entfernen)" className="p-2.5 rounded bg-[#1e293b] hover:bg-[#1e293b]/80 text-[#38bdf8]">
-                    <Scissors size={20} />
-                  </button>
+                {customLibraryParts.length === 0 && (
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                  <p className="mt-3 text-[10px] text-slate-500 leading-snug">
+                    <strong>Eigene GLB-Modelle:</strong> unten im Tab <strong>Props</strong> unter „Eigenes GLB“ wählen und <strong>in Szene platzieren</strong>, oder unter <strong>Projects</strong> (wenn Admin aktiv) Vorschaubild erzeugen und veröffentlichen / lokal speichern. „Lokale Props“ bleiben per IndexedDB erhalten.
+                  </p>
+                  </LeftPanelBeginnerChrome>
+                )}
+
+                <div className="mt-4">
+                  <PartLibrary
+                    apiBaseUrl={wpApiBaseUrl}
+                    refreshTrigger={libraryRefreshTrigger}
+                    activePartId={sourceMenuId}
+                    onRequestInfo={setPropLibraryHoverDetail}
+                    fabetsMenuEditorMode={isAdminUploadsEnabled && fabetsMenuEditorMode}
+                    onFabetsMenuEditWpPart={(part) => setFabetsMenuEditTarget({ kind: 'wpPart', part })}
+                    showWpIntroCopy={showLeftPanelTutorial}
+                  />
+                </div>
+
+                <div className="grid grid-cols-3 gap-3 mt-4 pt-4 border-t border-slate-200">
+                  <div className="relative">
+                    <PropInfoBadge compact onOpen={() => setPropLibraryHoverDetail({ ...PROPS_SCENE_INFO.mannikin })} />
+                    <button onClick={() => { setActiveTool(TOOLS.PLACE_MANNNIKIN); setActiveMenuProp('1.80m Mannikin'); setSourceMenuId(null); }} title="1.80m Mannikin (Referenz)" draggable={false} onDragStart={(e) => e.preventDefault()} className={`h-14 w-full rounded border flex items-center justify-center transition-colors ${activeTool === TOOLS.PLACE_MANNNIKIN ? 'border-blue-600 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-[#94a3b8] hover:border-[#94a3b8] hover:text-[#334155]'}`}>
+                      <UserRound size={22} />
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <PropInfoBadge compact onOpen={() => setPropLibraryHoverDetail({ ...PROPS_SCENE_INFO.tripod })} />
+                    <button onClick={() => { setActiveTool(TOOLS.PLACE_TRIPOD); setActiveMenuProp('Studio Spot'); setSourceMenuId(null); }} title="Studio Spot (Beleuchtung)" draggable={false} onDragStart={(e) => e.preventDefault()} className={`h-14 w-full rounded border flex items-center justify-center transition-colors ${activeTool === TOOLS.PLACE_TRIPOD ? 'border-blue-600 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-[#94a3b8] hover:border-[#94a3b8] hover:text-[#334155]'}`}>
+                      <Lamp size={22} />
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <PropInfoBadge compact onOpen={() => setPropLibraryHoverDetail({ ...PROPS_SCENE_INFO.pallet })} />
+                    <button
+                      onClick={() => {
+                        setActiveTab(TABS.PROPS);
+                        setAppMode(APP_MODES.PROPS);
+                        setActiveTool(TOOLS.PLACE_PALLET);
+                        setActiveMenuProp('Euro-Palette');
+                        setSourceMenuId(null);
+                      }}
+                      title="Euro-Palette platzieren"
+                      draggable={false}
+                      onDragStart={(e) => e.preventDefault()}
+                      className={`h-14 w-full rounded border flex items-center justify-center transition-colors ${activeTool === TOOLS.PLACE_PALLET ? 'border-blue-600 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-[#94a3b8] hover:border-[#94a3b8] hover:text-[#334155]'}`}
+                    >
+                      <Package size={22} />
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <PropInfoBadge compact onOpen={() => setPropLibraryHoverDetail({ ...PROPS_SCENE_INFO.weight })} />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppMode(APP_MODES.PROPS);
+                        setIsStaticsActive(true);
+                        setActiveTool(TOOLS.PLACE_WEIGHT);
+                        setActiveMenuProp('Prüfgewicht');
+                        setSourceMenuId(null);
+                      }}
+                      title="Statik-Prüfgewicht"
+                      draggable={false}
+                      onDragStart={(e) => e.preventDefault()}
+                      className={`h-full min-h-[2.875rem] w-full rounded bg-[#1e293b] hover:bg-[#1e293b]/80 flex items-center justify-center transition-colors ${activeTool === TOOLS.PLACE_WEIGHT ? 'ring-2 ring-[#ef4444] ring-inset text-[#fca5a5]' : 'text-[#fca5a5]'}`}
+                    >
+                      <Anchor size={22} />
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <PropInfoBadge compact onOpen={() => setPropLibraryHoverDetail({ ...PROPS_SCENE_INFO.aiBrace })} />
+                    <button type="button" onClick={applyAiBracing} title="KI-Verstärkung ausführen" className="w-full min-h-[2.875rem] rounded bg-[#1e293b] hover:bg-[#1e293b]/80 text-[#84cc16] flex items-center justify-center p-2.5">
+                      <WandSparkles size={20} />
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <PropInfoBadge compact onOpen={() => setPropLibraryHoverDetail({ ...PROPS_SCENE_INFO.aiOpt })} />
+                    <button type="button" onClick={applyAiOptimization} title="KI-Materialoptimierung ausführen" className="w-full min-h-[2.875rem] rounded bg-[#1e293b] hover:bg-[#1e293b]/80 text-[#38bdf8] flex items-center justify-center p-2.5">
+                      <Scissors size={20} />
+                    </button>
+                  </div>
                 </div>
                 <button
                   onClick={raiseStructureByOneStep}
-                  className="mt-3 w-full px-3 py-2 rounded border border-[#dbe2ea] bg-white text-[11px] font-semibold text-slate-700 hover:text-[#0ea5e9]"
-                  title="Struktur um 1 Rasterstufe anheben (z.B. für Rollen)"
+                  className="mt-3 w-full px-3 py-2 rounded border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:text-[#0ea5e9]"
+                  title="Struktur um 1 Rasterstufe anheben (z. B. für Rollen)"
                 >
-                  Struktur +1 Raster (für Rollen)
+                  Struktur + 1
                 </button>
-                <div className="mt-3 rounded-lg border border-[#dbe2ea] bg-white p-3 space-y-2">
+                <div className="mt-3 rounded-lg border border-slate-200 bg-white p-3 space-y-2">
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                  <p className="text-[10px] text-slate-500 leading-snug">
+                    YZ-Ebene bei <strong className="font-semibold text-slate-600">x = 0</strong>, XZ-Ebene bei <strong className="font-semibold text-slate-600">z = 0</strong>. Gilt für Voxel-Bau, Materialflächen, <strong className="font-semibold text-slate-600">Voxel-Farbe (Paint)</strong>, Props (Mannikin, Spot, Palette), Prüfgewichte, GLB-Drop und <strong className="font-semibold text-slate-600">Löschen: Rechtsklick</strong> (Laptop) bzw. <strong className="font-semibold text-slate-600">ca. ½ s auf dem Objekt halten</strong> (iPad / Touch). <strong className="font-semibold text-slate-600">3D-Bauteile aus dem Menü</strong> (z.&nbsp;B. Rollen): beim <strong className="font-semibold text-slate-600">finalen Platzieren</strong> auf Voxel oder Boden entstehen automatisch die Spiegel-Bauteile, wenn eine Spiegelebene aktiv ist.
+                  </p>
+                  </LeftPanelBeginnerChrome>
+                  <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isMirrorXActive}
+                      onChange={(e) => setIsMirrorXActive(e.target.checked)}
+                      className="rounded text-sky-500 focus:ring-sky-500"
+                    />
+                    X spiegeln
+                  </label>
+                  <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isMirrorZActive}
+                      onChange={(e) => setIsMirrorZActive(e.target.checked)}
+                      className="rounded text-violet-500 focus:ring-violet-500"
+                    />
+                    Z spiegeln
+                  </label>
+                </div>
+                <div className="mt-3 rounded-lg border border-slate-200 bg-white p-3 space-y-2">
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
                   <div className="text-[11px] font-semibold text-slate-600">Scharnier-Link (MVP)</div>
+                  </LeftPanelBeginnerChrome>
+                  {!showLeftPanelTutorial && <div className="text-[10px] font-semibold text-slate-600">Scharnier</div>}
                   <div className="text-[10px] text-slate-500">
                     {selectedSceneModel
                       ? `Ausgewählt: ${selectedSceneModel.type === 'TEST_WEIGHT' ? 'Prüfgewicht' : String(selectedSceneModel.id).slice(0, 8)}`
@@ -3835,7 +6737,7 @@ export default function Studio() {
                   <button
                     onClick={markSelectedAsHingeHalf}
                     disabled={!selectedSceneModel || selectedSceneModel.type === 'TEST_WEIGHT'}
-                    className="w-full px-2.5 py-1.5 rounded border border-[#dbe2ea] text-[10px] font-semibold text-slate-700 hover:text-[#0ea5e9] disabled:opacity-40"
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-200 text-[10px] font-semibold text-slate-700 hover:text-[#0ea5e9] disabled:opacity-40"
                   >
                     Als halbes Scharnier markieren
                   </button>
@@ -3847,8 +6749,8 @@ export default function Studio() {
                         disabled={!selectedSceneModel || selectedSceneModel.type === 'TEST_WEIGHT'}
                         className={`px-2 py-1 rounded border text-[10px] font-semibold ${
                           selectedHingeAxis === axis
-                            ? 'border-[#0ea5e9] bg-[#eff6ff] text-[#0284c7]'
-                            : 'border-[#dbe2ea] text-slate-600 hover:text-[#0ea5e9]'
+                            ? 'border-sky-500 bg-sky-50 text-sky-600'
+                            : 'border-slate-200 text-slate-600 hover:text-[#0ea5e9]'
                         } disabled:opacity-40`}
                       >
                         Achse {axis.toUpperCase()}
@@ -3859,14 +6761,14 @@ export default function Studio() {
                     <button
                       onClick={() => setHingePairSourceId(selectedSceneModelId)}
                       disabled={!selectedSceneModelId || selectedSceneModel?.type === 'TEST_WEIGHT'}
-                      className="px-2 py-1 rounded border border-[#dbe2ea] text-[10px] font-semibold text-slate-700 hover:text-[#0ea5e9] disabled:opacity-40"
+                      className="px-2 py-1 rounded border border-slate-200 text-[10px] font-semibold text-slate-700 hover:text-[#0ea5e9] disabled:opacity-40"
                     >
                       Quelle setzen
                     </button>
                     <button
                       onClick={createHingePair}
                       disabled={!hingePairSourceId || !selectedSceneModelId || hingePairSourceId === selectedSceneModelId}
-                      className="px-2 py-1 rounded border border-[#dbe2ea] text-[10px] font-semibold text-slate-700 hover:text-[#0ea5e9] disabled:opacity-40"
+                      className="px-2 py-1 rounded border border-slate-200 text-[10px] font-semibold text-slate-700 hover:text-[#0ea5e9] disabled:opacity-40"
                     >
                       Mit Auswahl koppeln
                     </button>
@@ -3894,14 +6796,14 @@ export default function Studio() {
                       />
                       <button
                         onClick={clearSelectedHingePair}
-                        className="w-full px-2 py-1 rounded border border-[#dbe2ea] text-[10px] font-semibold text-slate-700 hover:text-[#ef4444]"
+                        className="w-full px-2 py-1 rounded border border-slate-200 text-[10px] font-semibold text-slate-700 hover:text-[#ef4444]"
                       >
                         Kopplung lösen
                       </button>
                     </div>
                   )}
                 </div>
-                <div className="mt-4 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-3 space-y-3">
+                <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-slate-600">Statik / FEM</span>
                     <button
@@ -3909,7 +6811,7 @@ export default function Studio() {
                       className={`px-2.5 py-1 rounded text-[10px] font-bold border transition-colors ${
                         isStaticsActive
                           ? 'border-[#ef4444] bg-[#ef4444]/10 text-[#ef4444]'
-                          : 'border-[#dbe2ea] bg-white text-slate-600 hover:text-[#ef4444]'
+                          : 'border-slate-200 bg-white text-slate-600 hover:text-[#ef4444]'
                       }`}
                     >
                       {isStaticsActive ? 'AN' : 'AUS'}
@@ -3920,8 +6822,8 @@ export default function Studio() {
                       onClick={() => setFemSupportType(FEM_SUPPORT_TYPES.GROUND)}
                       className={`px-2 py-1 rounded border text-[10px] font-semibold transition-colors ${
                         femSupportType === FEM_SUPPORT_TYPES.GROUND
-                          ? 'border-[#0ea5e9] bg-[#eff6ff] text-[#0284c7]'
-                          : 'border-[#dbe2ea] bg-white text-slate-600 hover:text-[#0ea5e9]'
+                          ? 'border-sky-500 bg-sky-50 text-sky-600'
+                          : 'border-slate-200 bg-white text-slate-600 hover:text-[#0ea5e9]'
                       }`}
                     >
                       Boden
@@ -3930,16 +6832,59 @@ export default function Studio() {
                       onClick={() => setFemSupportType(FEM_SUPPORT_TYPES.ROLLERS)}
                       className={`px-2 py-1 rounded border text-[10px] font-semibold transition-colors ${
                         femSupportType === FEM_SUPPORT_TYPES.ROLLERS
-                          ? 'border-[#0ea5e9] bg-[#eff6ff] text-[#0284c7]'
-                          : 'border-[#dbe2ea] bg-white text-slate-600 hover:text-[#0ea5e9]'
+                          ? 'border-sky-500 bg-sky-50 text-sky-600'
+                          : 'border-slate-200 bg-white text-slate-600 hover:text-[#0ea5e9]'
                       }`}
                     >
                       Rollen
                     </button>
                   </div>
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
                   <div className="text-[10px] text-slate-500">
                     Lagerung: {femSupportType === FEM_SUPPORT_TYPES.GROUND ? 'stehend am Boden' : 'auf Rollen (seitlich weicher)'}
                   </div>
+                  <div className="rounded-md border border-amber-200/90 bg-amber-50/90 p-2 space-y-1.5">
+                    <div className="text-[10px] font-semibold text-amber-900">Vorläufige Annäherungswerte — zu verifizieren</div>
+                    <p className="text-[9px] text-amber-950/90 leading-snug">
+                      <strong className="font-semibold">Kommunikations-Referenz:</strong> Tischgestell ca.{' '}
+                      {FEM_REFERENCE_SCENARIO.tableLongFabets}×{FEM_REFERENCE_SCENARIO.tableWideFabets} Fabets Plan
+                      ({((FEM_REFERENCE_SCENARIO.tableLongFabets * FEM_REFERENCE_SCENARIO.voxelEdgeMm) / 1000).toFixed(2)}×
+                      {((FEM_REFERENCE_SCENARIO.tableWideFabets * FEM_REFERENCE_SCENARIO.voxelEdgeMm) / 1000).toFixed(2)} m),{' '}
+                      {FEM_REFERENCE_SCENARIO.legFabets} Fabets Stielhöhe (ca.{' '}
+                      {((FEM_REFERENCE_SCENARIO.legFabets * FEM_REFERENCE_SCENARIO.voxelEdgeMm) / 1000).toFixed(2)} m),{' '}
+                      Referenznutzlast „Person“ <strong className="font-semibold">{FEM_REFERENCE_SCENARIO.personMassKg} kg</strong> (Prüfgewicht im Modell
+                      dieselbe Zahl einstellen). Zahlen sind <strong className="font-semibold">kein</strong> FEM‑Nachweis — nur
+                      heuristisches Lastpfad‑Modell im 75‑mm‑Raster zum <strong className="font-semibold">Vergleich von Layouts</strong>.
+                      {' '}<strong className="font-semibold">Bibliotheks-Rohre:</strong> Hohlprofil (~{Math.round(PIPE_WALL_THICKNESS_M * 1000)} mm Wand), Stahl-Eigengewicht entlang der Achse; Voxel nahe der Verbindung: <strong className="font-semibold">Stütz-/Versteifungsfaktor</strong> auf die Biege-Kennzahl (nur Heuristik).
+                    </p>
+                  </div>
+                  <p className="text-[9px] text-slate-500 leading-snug">
+                    Farben = Stufen dieser dimensionslosen Kennzahl (nicht zwingend die erste reale Bruchstelle). Gut vernetzte Bereiche wirken im Modell etwas entlasteter.
+                  </p>
+                  </LeftPanelBeginnerChrome>
+                  {isStaticsActive && femApproxSummary && (
+                    <div className="rounded-md border border-slate-200 bg-white p-2 space-y-1 shadow-sm">
+                      <div className="text-[10px] font-semibold text-slate-700">Auswertung (gleiches Modell wie Färbung)</div>
+                      <div className="text-[10px] text-slate-600 tabular-nums">
+                        Max. Raster‑Kennzahl:{' '}
+                        <strong className="text-slate-900">{femApproxSummary.maxStress.toFixed(1)}</strong>
+                        {' — '}
+                        <span className="text-slate-800">{femApproxSummary.maxTierLabel}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-600 tabular-nums">
+                        Mittel über {femApproxSummary.voxelCount} Voxel:{' '}
+                        <strong className="text-slate-900">{femApproxSummary.meanStress.toFixed(1)}</strong>
+                      </div>
+                      <div className="text-[10px] text-slate-600">
+                        Prüfgewicht‑Objekte: {femApproxSummary.testWeightCount}
+                        {femApproxSummary.testWeightCount > 0 ? (
+                          <span className="tabular-nums"> — Summe Regler: {femApproxSummary.totalTestWeightKg} kg</span>
+                        ) : (
+                          <span className="text-amber-700"> — zum Vergleich Prüfgewicht platzieren</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   <label className="flex items-center justify-between text-[10px] text-slate-600 gap-2">
                     <span>Dyneema-Seile sichtbar</span>
                     <input
@@ -3953,9 +6898,16 @@ export default function Studio() {
                     <>
                       <button
                         onClick={() => { setAppMode(APP_MODES.PROPS); setActiveTool(TOOLS.PLACE_WEIGHT); setActiveMenuProp('Prüfgewicht'); }}
-                        className="w-full px-3 py-2 rounded border border-[#dbe2ea] bg-white text-[11px] font-semibold text-slate-700 hover:text-[#ef4444]"
+                        className="w-full px-3 py-2 rounded border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:text-[#ef4444]"
                       >
                         Prüfgewicht setzen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={applyFemReferencePersonLoad}
+                        className="w-full px-3 py-1.5 rounded border border-amber-300 bg-amber-50 text-[10px] font-semibold text-amber-950 hover:bg-amber-100"
+                      >
+                        Referenzlast {FEM_REFERENCE_SCENARIO.personMassKg} kg (alle Prüfgewichte)
                       </button>
                       {selectedWeightId && (
                         <div className="space-y-1">
@@ -3977,7 +6929,7 @@ export default function Studio() {
                           />
                         </div>
                       )}
-                      <div className="rounded border border-[#dbe2ea] bg-white p-2">
+                      <div className="rounded border border-slate-200 bg-white p-2">
                         <div className="flex items-center justify-between mb-1">
                           <span className="text-[10px] font-semibold text-slate-600">Bracing Advisor v1</span>
                           <span className="text-[10px] text-slate-500">{criticalVoxelCount} kritisch</span>
@@ -3994,7 +6946,7 @@ export default function Studio() {
                             <div className="mt-2 grid grid-cols-2 gap-1.5">
                               <button
                                 onClick={() => applyBracingSuggestions(1)}
-                                className="px-2 py-1 rounded border border-[#dbe2ea] text-[10px] font-semibold text-slate-700 hover:text-[#0f172a]"
+                                className="px-2 py-1 rounded border border-slate-200 text-[10px] font-semibold text-slate-700 hover:text-[#0f172a]"
                               >
                                 +1 Strebe
                               </button>
@@ -4007,9 +6959,11 @@ export default function Studio() {
                             </div>
                           </>
                         ) : (
+                          <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
                           <div className="text-[10px] text-slate-500">
                             Keine offensichtlichen Diagonal-Vorschläge gefunden.
                           </div>
+                          </LeftPanelBeginnerChrome>
                         )}
                       </div>
                     </>
@@ -4020,141 +6974,50 @@ export default function Studio() {
           </div>
         </aside>
 
-        <main className="flex-1 relative bg-[#f5f5f7]">
-          <a
-            href="https://fabets.builders"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="absolute top-3 left-3 z-50 px-2 py-1 rounded bg-white/80 backdrop-blur-sm border border-[#e2e8f0] text-[10px] font-bold tracking-wider text-slate-700 hover:text-[#0ea5e9]"
-            title="Zur fabets.builders Homepage"
-          >
-            FABETS
-          </a>
-          {/* SCHWEBENDE CAD CONTROLS */}
-          {showSceneHud && (
-          <>
-          <div className="absolute top-6 right-6 z-50 flex items-center gap-3 bg-white/90 backdrop-blur-sm px-4 py-2 rounded-lg border border-[#e2e8f0] shadow-sm">
-            <button onClick={() => setCameraPreset(isPerspective ? 'top' : 'perspective')} className="text-[10px] font-bold text-slate-600 hover:text-[#00eeff] transition-colors border-r border-[#e2e8f0] pr-3">
-              {isPerspective ? '3D PERSPEKTIVE' : '2D ORTHO-PLAN'}
-            </button>
-            <button onClick={() => setResetCam(prev => prev + 1)} className="text-[10px] font-bold text-[#1e293b] hover:text-[#00eeff] transition-colors pl-1 inline-flex items-center gap-1.5">
-              <ScanSearch size={14} /> ZENTRIEREN
-            </button>
-            <button
-              onClick={() => setIsStaticsActive(!isStaticsActive)}
-              className={`text-[10px] font-bold transition-colors pl-3 border-l border-[#e2e8f0] ${isStaticsActive ? 'text-red-500' : 'text-slate-600 hover:text-[#00eeff]'}`}
+        <main className={`flex-1 relative ${studioUi.viewportBg} min-h-0 ${isIphoneStudioUi ? 'flex flex-col' : ''}`}>
+          {propLibraryHoverDetail && (propLibraryHoverDetail.body || propLibraryHoverDetail.title) ? (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="prop-scene-info-title"
+              className="absolute inset-0 z-[42] flex items-center justify-center bg-black/30 px-4 py-10 sm:px-8 sm:py-14"
+              onClick={() => setPropLibraryHoverDetail(null)}
             >
-              {isStaticsActive ? 'STATIK: AN' : 'STATIK-CHECK'}
-            </button>
-            {dragModeUi.visible && (
-              <div className="flex items-center gap-2 pl-3 border-l border-[#e2e8f0]">
-                <button
-                  onClick={() => nudgeSceneModelRotation(-1, 'y')}
-                  title="Y-Achse -90°"
-                  className="p-1.5 rounded border border-[#dbe2ea] text-slate-600 hover:text-[#0ea5e9] hover:border-[#7dd3fc] transition-colors"
-                >
-                  <RotateCcw size={14} />
-                </button>
-                <button
-                  onClick={() => nudgeSceneModelRotation(1, 'y')}
-                  title="Y-Achse +90°"
-                  className="p-1.5 rounded border border-[#dbe2ea] text-slate-600 hover:text-[#0ea5e9] hover:border-[#7dd3fc] transition-colors"
-                >
-                  <RotateCw size={14} />
-                </button>
-                <button
-                  onClick={() => nudgeSceneModelRotation(-1, 'x')}
-                  title="X-Achse -90°"
-                  className="px-2 py-1 rounded border border-[#dbe2ea] text-[10px] font-bold text-slate-600 hover:text-[#0ea5e9] hover:border-[#7dd3fc] transition-colors"
-                >
-                  X-
-                </button>
-                <button
-                  onClick={() => nudgeSceneModelRotation(1, 'x')}
-                  title="X-Achse +90°"
-                  className="px-2 py-1 rounded border border-[#dbe2ea] text-[10px] font-bold text-slate-600 hover:text-[#0ea5e9] hover:border-[#7dd3fc] transition-colors"
-                >
-                  X+
-                </button>
-                <button
-                  onClick={() => nudgeSceneModelRotation(-1, 'z')}
-                  title="Z-Achse -90°"
-                  className="px-2 py-1 rounded border border-[#dbe2ea] text-[10px] font-bold text-slate-600 hover:text-[#0ea5e9] hover:border-[#7dd3fc] transition-colors"
-                >
-                  Z-
-                </button>
-                <button
-                  onClick={() => nudgeSceneModelRotation(1, 'z')}
-                  title="Z-Achse +90°"
-                  className="px-2 py-1 rounded border border-[#dbe2ea] text-[10px] font-bold text-slate-600 hover:text-[#0ea5e9] hover:border-[#7dd3fc] transition-colors"
-                >
-                  Z+
-                </button>
-              </div>
-            )}
-          </div>
-          <div className="absolute top-20 right-6 z-50 w-40">
-            <div className="text-[10px] font-semibold text-slate-500 mb-2 px-1">FABETS VIEW CUBE</div>
-            <div className="flex justify-center">
-              <div className="relative w-20 h-20" style={{ perspective: '500px' }}>
-                <div
-                  className="absolute inset-0"
-                  style={{
-                    transformStyle: 'preserve-3d',
-                    transform: `rotateX(24deg) rotateY(${viewCubeYaw}deg)`,
-                  }}
-                >
+              <div
+                className="max-h-[min(72vh,36rem)] w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-200/95 bg-white/95 shadow-2xl backdrop-blur-md flex flex-col pointer-events-auto"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="relative flex flex-wrap items-start gap-4 border-b border-slate-100 px-5 py-4 pr-12 sm:px-7 sm:py-5 sm:pr-14">
                   <button
-                    onClick={() => setCameraPreset('front')}
-                    className={`absolute inset-0 m-auto w-12 h-12 rounded border text-[9px] font-bold ${!isPerspective && cameraView === 'front' ? 'border-[#0ea5e9] text-[#0284c7] bg-[#eff6ff]' : 'border-[#cbd5e1] text-slate-700 bg-white hover:text-[#0ea5e9]'}`}
-                    style={{ transform: 'translateZ(20px)' }}
-                    title="Frontansicht"
+                    type="button"
+                    onClick={() => setPropLibraryHoverDetail(null)}
+                    className="absolute right-3 top-3 rounded-full p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    aria-label="Info schließen"
                   >
-                    FRONT
+                    <X size={18} strokeWidth={2} />
                   </button>
-                  <button
-                    onClick={() => setCameraPreset('right')}
-                    className={`absolute inset-0 m-auto w-12 h-12 rounded border text-[9px] font-bold ${!isPerspective && cameraView === 'right' ? 'border-[#0ea5e9] text-[#0284c7] bg-[#eff6ff]' : 'border-[#cbd5e1] text-slate-700 bg-white hover:text-[#0ea5e9]'}`}
-                    style={{ transform: 'rotateY(90deg) translateZ(20px)' }}
-                    title="Rechtsansicht"
-                  >
-                    RIGHT
-                  </button>
-                  <button
-                    onClick={() => setCameraPreset('top')}
-                    className={`absolute inset-0 m-auto w-12 h-12 rounded border text-[9px] font-bold ${!isPerspective && cameraView === 'top' ? 'border-[#0ea5e9] text-[#0284c7] bg-[#eff6ff]' : 'border-[#cbd5e1] text-slate-700 bg-white hover:text-[#0ea5e9]'}`}
-                    style={{ transform: 'rotateX(90deg) translateZ(20px)' }}
-                    title="Aufsicht"
-                  >
-                    TOP
-                  </button>
+                  {propLibraryHoverDetail.thumbnail ? (
+                    <div className="h-24 w-24 shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-slate-50 sm:h-32 sm:w-32">
+                      <img src={propLibraryHoverDetail.thumbnail} alt="" className="h-full w-full object-contain" draggable={false} />
+                    </div>
+                  ) : null}
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Prop-Info</p>
+                    <h2 id="prop-scene-info-title" className="text-base font-bold leading-snug text-slate-900 sm:text-xl">
+                      {propLibraryHoverDetail.title || 'Bauteil'}
+                    </h2>
+                  </div>
+                </div>
+                <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 sm:px-7 sm:py-5">
+                  <p className="text-sm leading-relaxed text-slate-700 sm:text-base whitespace-pre-line">
+                    {propLibraryHoverDetail.body || 'Keine Beschreibung hinterlegt.'}
+                  </p>
                 </div>
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-1 mt-2 bg-white/80 backdrop-blur-sm rounded-md border border-[#e2e8f0] p-1">
-              <button onClick={() => setCameraPreset('left')} className={`px-1.5 py-1 text-[10px] rounded border ${!isPerspective && cameraView === 'left' ? 'border-[#0ea5e9] text-[#0284c7] bg-[#eff6ff]' : 'border-[#dbe2ea] text-slate-600 hover:text-[#0ea5e9]'}`}>LEFT</button>
-              <button onClick={() => setCameraPreset('back')} className={`px-1.5 py-1 text-[10px] rounded border ${!isPerspective && cameraView === 'back' ? 'border-[#0ea5e9] text-[#0284c7] bg-[#eff6ff]' : 'border-[#dbe2ea] text-slate-600 hover:text-[#0ea5e9]'}`}>BACK</button>
-              <button onClick={() => setCameraPreset('bottom')} className={`px-1.5 py-1 text-[10px] rounded border ${!isPerspective && cameraView === 'bottom' ? 'border-[#0ea5e9] text-[#0284c7] bg-[#eff6ff]' : 'border-[#dbe2ea] text-slate-600 hover:text-[#0ea5e9]'}`}>BOTTOM</button>
-            </div>
-            <button
-              onClick={() => setCameraPreset('perspective')}
-              className={`mt-2 w-full px-1.5 py-1 text-[10px] rounded border inline-flex items-center justify-center gap-1 bg-white/80 backdrop-blur-sm ${isPerspective ? 'border-[#0ea5e9] text-[#0284c7] bg-[#eff6ff]' : 'border-[#dbe2ea] text-slate-600 hover:text-[#0ea5e9]'}`}
-              title="Perspektive (frei drehbar)"
-            >
-              <Box size={11} />
-              <span>PERS</span>
-            </button>
-            <button
-              onClick={() => setCameraPreset('perspective')}
-              className="mt-1 w-full px-1.5 py-1 text-[10px] rounded border border-[#dbe2ea] bg-white/80 backdrop-blur-sm text-slate-700 hover:text-[#0ea5e9]"
-              title="Gesamtperspektive"
-            >
-              HOME
-            </button>
-            <div className="mt-2 text-[9px] text-slate-500 px-1">Bei Seitenklick Auto-Fit/Zoom auf Gesamtmodell.</div>
-          </div>
+          ) : null}
           {isStaticsActive && selectedWeightId && (
-            <div className="absolute top-20 right-6 z-50 bg-white/90 backdrop-blur-sm p-4 rounded-lg border border-[#e2e8f0] shadow-sm w-64">
+            <div className="absolute top-40 right-4 z-50 w-64 rounded-lg border border-slate-200 bg-white/90 p-4 shadow-sm backdrop-blur-sm">
               <label className="text-[10px] font-bold text-slate-600 mb-2 flex justify-between">
                 <span>GEWICHT EINSTELLEN</span>
                 <span className="text-red-500">
@@ -4177,8 +7040,6 @@ export default function Studio() {
               />
             </div>
           )}
-          </>
-          )}
           <div ref={sceneOverlayRef} className="absolute inset-0 z-10" 
             onContextMenu={handleSceneContextMenu}
             onPointerDown={(event) => {
@@ -4187,7 +7048,6 @@ export default function Studio() {
               if (modelDragStateRef.current.isDragging && modelDragStateRef.current.pointerId != null) {
                 modelDragStateRef.current.isDragging = false;
                 modelDragStateRef.current.pointerId = null;
-                setDragModeUi({ visible: false, freeMove: false });
                 setSourceMenuId(null);
                 setActiveModelId(null);
                 setSnapHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev));
@@ -4197,20 +7057,28 @@ export default function Studio() {
               }
             }}
           >
-            <Canvas ref={canvasRef} onPointerUp={(event) => { handlePointerUp(event); if (modelDragStateRef.current.pointerId != null) releaseSceneModelDrag(event); }} shadows gl={{ preserveDrawingBuffer: true }} onPointerMissed={(event) => { setPreviewVoxel(null); setTempVoxels([]); setIsDrawing(false); setStartPos(null); setExtrudeNormal(null); setStartPixels(null); if (modelDragStateRef.current.pointerId != null) releaseSceneModelDrag(event); }} onPointerMove={handleCanvasPointerMove} onPointerDown={handlePointerDown} onCreated={({ scene, camera, gl }) => {
+            <Canvas ref={canvasRef} onPointerUp={(event) => { handlePointerUp(event); requestAnimationFrame(() => { if (modelDragStateRef.current.isDragging) releaseSceneModelDrag(event); }); }} shadows gl={{ preserveDrawingBuffer: true }} onPointerMissed={(event) => { setPreviewVoxel(null); setTempVoxels([]); setIsDrawing(false); setStartPos(null); setExtrudeNormal(null); setStartPixels(null); if (modelDragStateRef.current.isDragging) releaseSceneModelDrag(event); }} onPointerMove={handleCanvasPointerMove} onPointerDown={handlePointerDown}             onCreated={({ scene, camera, gl }) => {
               scene.background = new THREE.Color('#f5f5f7');
               activeCameraRef.current = camera;
               domCanvasRef.current = gl.domElement;
               sceneRef.current = scene;
               glRef.current = gl;
+              gl.domElement.style.touchAction = 'none';
             }}>
+                <ActiveCameraSync targetRef={activeCameraRef} />
                 <PerspectiveCamera makeDefault={isPerspective} position={[1, 1, 1.5]} fov={cameraFov} />
-                <OrthographicCamera makeDefault={!isPerspective} position={[0, 4, 0]} zoom={95} near={0.1} far={200} />
-                <CameraController resetTrigger={resetCam} contentRef={contentRef} isPerspective={isPerspective} cameraView={cameraView} />
+                <OrthographicCamera makeDefault={!isPerspective} position={[0, 4, 0]} zoom={1} near={0.1} far={200} />
+                <CameraController resetTrigger={resetCam} contentRef={contentRef} fitTargetRef={cameraFitRef} isPerspective={isPerspective} cameraView={cameraView} />
                 <ambientLight intensity={0.5} /> 
                 <directionalLight position={[10, 15, 10]} intensity={1} castShadow />
-                <Environment preset={hdri} background={showHdriBackground} blur={envBlur} intensity={envIntensity} />
-                {dragModeUi.visible && snapHighlight.visible && (
+                <Environment
+                  preset={hdri}
+                  background={showHdriBackground}
+                  blur={envBlur}
+                  environmentIntensity={envIntensity}
+                  backgroundIntensity={showHdriBackground ? envIntensity : 1}
+                />
+                {snapHighlight.visible && (
                   <mesh
                     position={snapHighlight.position}
                     quaternion={snapHighlight.quaternion}
@@ -4222,13 +7090,35 @@ export default function Studio() {
                 )}
                 <Suspense fallback={null}>
                   <group ref={contentRef} scale={globalScale} visible={!isCapturing}>
+                    {(isMirrorXActive || isMirrorZActive) && (
+                      <group>
+                        {isMirrorXActive && (
+                          <mesh
+                            position={[0, mirrorHelperLayout.yMid, mirrorHelperLayout.zMid]}
+                            rotation={[0, Math.PI / 2, 0]}
+                            renderOrder={-2}
+                            raycast={() => null}
+                          >
+                            <planeGeometry args={[mirrorHelperLayout.spanZ, mirrorHelperLayout.spanY]} />
+                            <meshBasicMaterial color="#38bdf8" transparent opacity={0.07} side={THREE.DoubleSide} depthWrite={false} />
+                          </mesh>
+                        )}
+                        {isMirrorZActive && (
+                          <mesh position={[mirrorHelperLayout.xMid, mirrorHelperLayout.yMid, 0]} renderOrder={-2} raycast={() => null}>
+                            <planeGeometry args={[mirrorHelperLayout.spanX, mirrorHelperLayout.spanY]} />
+                            <meshBasicMaterial color="#a855f7" transparent opacity={0.07} side={THREE.DoubleSide} depthWrite={false} />
+                          </mesh>
+                        )}
+                      </group>
+                    )}
+                    <group ref={cameraFitRef}>
                     {/* Diese Gruppe fasst alle gebauten Voxel für den Export zusammen */}
                     <group ref={exportGroupRef}>
                       {voxels.map((voxel) => (
                         <group
                           key={voxel.id}
                           position={voxel.position}
-                          userData={{ isVoxel: true }}
+                          userData={{ isVoxel: true, voxelId: voxel.id }}
                           onPointerMove={handlePointerMove}
                           onPointerDown={handlePointerDown}
                           onPointerUp={handlePointerUp}
@@ -4252,104 +7142,213 @@ export default function Studio() {
                             isStaticsActive={isStaticsActive}
                             stressColor={voxelStressColors[voxel.id]}
                             showDyneemaCables={showDyneemaCables}
-                          />
-                          <axesHelper
-                            args={[VOXEL_SIZE * ((voxel.scale || 1) * 0.8)]}
-                            raycast={() => null}
+                            getClientPoint={getClientPoint}
+                            touchHoldDeleteDisabled={
+                              (activeTab === TABS.PROPS && activeTool === TOOLS.BUILD) ||
+                              (isPaintMode && activeColor !== null)
+                            }
                           />
                         </group>
                       ))}
+                      {pipeRuns.map((run) => (
+                        <PipeRunMesh
+                          key={run.id}
+                          pipeId={run.id}
+                          a={run.a}
+                          b={run.b}
+                          radius={run.radius != null ? run.radius : PIPE_ONE_INCH_RADIUS_M}
+                          color={run.color}
+                          onPipeRightClick={(ev, pid) => handleRightClick(ev, pid, 'pipe')}
+                          onPipePaintClick={handlePipeRunPaintPointer}
+                          getClientPoint={getClientPoint}
+                          pipeTouchHoldDisabled={isPaintMode && activeColor !== null}
+                        />
+                      ))}
                     </group>
-                    {metaVolumeDemoEnabled && (
-                      <group position={[VOXEL_SIZE * 10, 0, 0]} raycast={() => null}>
-                        <group>
-                          <axesHelper args={[VOXEL_SIZE * 2]} raycast={() => null} />
-                          <MetaVoxelCloud voxels={metaBaseVoxels} color="#64748b" />
-                        </group>
-
-                        <group position={[0, VOXEL_SIZE * 2, -VOXEL_SIZE * 2]}>
-                          <group rotation={[-THREE.MathUtils.degToRad(metaBackrestAngle), 0, 0]}>
-                            <group position={[0, 0, VOXEL_SIZE * 2]}>
-                              <axesHelper args={[VOXEL_SIZE * 1.8]} raycast={() => null} />
-                              <MetaVoxelCloud voxels={metaBackrestVoxels} color="#0ea5e9" />
-
-                              <group position={[0, VOXEL_SIZE * 4, VOXEL_SIZE * 0.2]}>
-                                <group rotation={[-THREE.MathUtils.degToRad(metaHeadrestAngle), 0, 0]}>
-                                  <group position={[0, 0, VOXEL_SIZE * 0.8]}>
-                                    <axesHelper args={[VOXEL_SIZE * 1.4]} raycast={() => null} />
-                                    <MetaVoxelCloud voxels={metaHeadrestVoxels} color="#22c55e" />
-                                  </group>
-                                </group>
-                              </group>
-                            </group>
-                          </group>
-                        </group>
-                      </group>
-                    )}
-                    {tempVoxels.length > 0 && activeTab === TABS.PROPS && activeTool === TOOLS.BUILD && (
-                      tempVoxels.map((pos, index) => {
-                        const isLokomotive = index === tempVoxels.length - 1;
-                        const wagonColor = MATERIAL_DEFS[selectedMaterial]?.color || '#888888';
-                        return (
-                        <mesh key={`preview-line-${index}`} position={pos}>
-                          <boxGeometry args={[0.075, 0.075, 0.075]} />
-                          {isLokomotive ? (
-                            <meshStandardMaterial
-                              color="#eab308"
-                              transparent={true}
-                              opacity={0.8}
-                              emissive="#eab308"
-                              emissiveIntensity={0.4}
-                              depthWrite={false}
-                            />
-                          ) : (
-                            <meshStandardMaterial
-                              color={wagonColor}
-                              transparent={true}
-                              opacity={0.6}
-                              depthWrite={false}
-                            />
-                          )}
+                    {activeTool === TOOLS.PIPE_RUN && (['a', 'b']).map((key) => {
+                      const idStr = pipeRunPropPick[key];
+                      if (!idStr) return null;
+                      const c = resolveLibraryPartSceneModelCenter(idStr, sceneModels);
+                      if (!c) return null;
+                      return (
+                        <mesh key={`pipe-library-pick-${key}`} position={c} raycast={() => null}>
+                          <sphereGeometry args={[0.014, 20, 20]} />
+                          <meshStandardMaterial color="#fb923c" emissive="#ea580c" emissiveIntensity={0.85} />
                         </mesh>
-                      )})
+                      );
+                    })}
+                    {tempVoxels.length > 0 && activeTab === TABS.PROPS && activeTool === TOOLS.BUILD && (
+                      <>
+                        {tempVoxels.map((pos, index) => {
+                          const isLokomotive = index === tempVoxels.length - 1;
+                          const wagonColor = MATERIAL_DEFS[selectedMaterial]?.color || '#888888';
+                          const mirrorGhostMeshes = [];
+                          if (isMirrorXActive || isMirrorZActive) {
+                            for (const [mx, mz] of mirrorPaintTransformPairs(isMirrorXActive, isMirrorZActive)) {
+                              const p = mirrorWorldPositionXZ(pos, mx, mz);
+                              if (posKey4(p) === posKey4(pos)) continue;
+                              mirrorGhostMeshes.push(
+                                <mesh key={`preview-mir-${index}-${mx}-${mz}`} position={p}>
+                                  <boxGeometry args={[0.075, 0.075, 0.075]} />
+                                  {isLokomotive ? (
+                                    <meshStandardMaterial
+                                      color="#eab308"
+                                      transparent={true}
+                                      opacity={0.45}
+                                      emissive="#eab308"
+                                      emissiveIntensity={0.2}
+                                      depthWrite={false}
+                                    />
+                                  ) : (
+                                    <meshStandardMaterial
+                                      color={wagonColor}
+                                      transparent={true}
+                                      opacity={0.35}
+                                      depthWrite={false}
+                                    />
+                                  )}
+                                </mesh>
+                              );
+                            }
+                          }
+                          return (
+                            <React.Fragment key={`preview-line-${index}`}>
+                              <mesh position={pos}>
+                                <boxGeometry args={[0.075, 0.075, 0.075]} />
+                                {isLokomotive ? (
+                                  <meshStandardMaterial
+                                    color="#eab308"
+                                    transparent={true}
+                                    opacity={0.8}
+                                    emissive="#eab308"
+                                    emissiveIntensity={0.4}
+                                    depthWrite={false}
+                                  />
+                                ) : (
+                                  <meshStandardMaterial
+                                    color={wagonColor}
+                                    transparent={true}
+                                    opacity={0.6}
+                                    depthWrite={false}
+                                  />
+                                )}
+                              </mesh>
+                              {mirrorGhostMeshes}
+                            </React.Fragment>
+                          );
+                        })}
+                      </>
                     )}
                     {!tempVoxels.length && previewVoxel && activeTab === TABS.PROPS && activeTool === TOOLS.BUILD && (
-                      <mesh position={previewVoxel}>
-                        <boxGeometry args={[0.0751, 0.0751, 0.0751]} />
-                        <meshBasicMaterial color="yellow" transparent opacity={0.4} />
-                      </mesh>
+                      <>
+                        <mesh position={previewVoxel}>
+                          <boxGeometry args={[0.0751, 0.0751, 0.0751]} />
+                          <meshBasicMaterial color="yellow" transparent opacity={0.4} />
+                        </mesh>
+                        {(isMirrorXActive || isMirrorZActive) &&
+                          mirrorPaintTransformPairs(isMirrorXActive, isMirrorZActive).map(([mx, mz]) => {
+                            const p = mirrorWorldPositionXZ(previewVoxel, mx, mz);
+                            if (posKey4(p) === posKey4(previewVoxel)) return null;
+                            return (
+                              <mesh key={`preview-voxel-mir-${mx}-${mz}`} position={p}>
+                                <boxGeometry args={[0.0751, 0.0751, 0.0751]} />
+                                <meshBasicMaterial color="yellow" transparent opacity={0.22} depthWrite={false} />
+                              </mesh>
+                            );
+                          })}
+                      </>
                     )}
                     {sceneProps.map((p) => {
-                      if (p.type === TOOLS.PLACE_MANNNIKIN) return <mesh key={p.id} onContextMenu={(e) => handleRightClick(e, p.id, 'prop')}><Mannikin position={p.position} /></mesh>;
-                      if (p.type === TOOLS.PLACE_TRIPOD) return <mesh key={p.id} onContextMenu={(e) => handleRightClick(e, p.id, 'prop')}><StudioLight position={[p.position[0], p.position[1] + 1.5, p.position[2]]} intensity={tripodLightIntensity} angle={spotAngle} /></mesh>;
-                      if (p.type === TOOLS.PLACE_PALLET) return <mesh key={p.id} onContextMenu={(e) => handleRightClick(e, p.id, 'prop')}><PackagedPallet position={p.position} volumeLiters={stats.volume} /></mesh>;
-                      if (p.type === 'imported') return <ImportedModel key={p.id} prop={p} onRightClick={(e) => handleRightClick(e, p.id, 'prop')} onClick={(event) => {
+                      if (p.type === TOOLS.PLACE_MANNNIKIN) {
+                        return (
+                          <TouchHoldMesh
+                            key={p.id}
+                            getClientPoint={getClientPoint}
+                            onContextMenu={(e) => handleRightClick(e, p.id, 'prop')}
+                            holdDisabled={isPaintMode && activeColor !== null}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (isPaintMode && activeColor !== null) applySwatchColorToSceneProps(p.id);
+                              else if (isPropsMode) setSelectedScenePropId(p.id);
+                            }}
+                          >
+                            <Mannikin position={p.position} />
+                          </TouchHoldMesh>
+                        );
+                      }
+                      if (p.type === TOOLS.PLACE_TRIPOD) {
+                        return (
+                          <TouchHoldMesh
+                            key={p.id}
+                            getClientPoint={getClientPoint}
+                            onContextMenu={(e) => handleRightClick(e, p.id, 'prop')}
+                            holdDisabled={isPaintMode && activeColor !== null}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (isPaintMode && activeColor !== null) applySwatchColorToSceneProps(p.id);
+                              else if (isPropsMode) setSelectedScenePropId(p.id);
+                            }}
+                          >
+                            <StudioLight position={[p.position[0], p.position[1] + 1.5, p.position[2]]} intensity={tripodLightIntensity} angle={spotAngle} />
+                          </TouchHoldMesh>
+                        );
+                      }
+                      if (p.type === TOOLS.PLACE_PALLET) {
+                        return (
+                          <TouchHoldMesh
+                            key={p.id}
+                            getClientPoint={getClientPoint}
+                            onContextMenu={(e) => handleRightClick(e, p.id, 'prop')}
+                            holdDisabled={isPaintMode && activeColor !== null}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (isPaintMode && activeColor !== null) applySwatchColorToSceneProps(p.id);
+                              else if (isPropsMode) setSelectedScenePropId(p.id);
+                            }}
+                          >
+                            <PackagedPallet position={p.position} volumeLiters={stats.volume} />
+                          </TouchHoldMesh>
+                        );
+                      }
+                      if (p.type === 'imported') return <ImportedModel key={p.id} prop={p} getClientPoint={getClientPoint} touchHoldDisabled={isPaintMode && activeColor !== null} onRightClick={(e) => handleRightClick(e, p.id, 'prop')} onClick={(event) => {
                         event.stopPropagation();
                         if (!event?.object?.isMesh) return;
-                        if (isPaintMode && activeColor !== null) { setSceneProps((prev) => prev.map((item) => (item.id === p.id ? { ...item, color: activeColor === PAINT_CLEAR ? null : activeColor } : item))); return; }
+                        if (isPaintMode && activeColor !== null) {
+                          applySwatchColorToSceneProps(p.id);
+                          return;
+                        }
                         if (isPropsMode) { setSelectedScenePropId(p.id); }
                       }} />;
-                      if (p.type === 'library_part') return <LibraryPart key={p.id} part={p} onRightClick={(e) => handleRightClick(e, p.id, 'prop')} onSelect={(event) => {
+                      if (p.type === 'library_part') return <LibraryPart key={p.id} part={p} getClientPoint={getClientPoint} touchHoldDisabled={isPaintMode && activeColor !== null} onRightClick={(e) => handleRightClick(e, p.id, 'prop')} onSelect={(event) => {
                         event.stopPropagation();
-                        if (isPaintMode && activeColor !== null) { setSceneProps((prev) => prev.map((item) => (item.id === p.id ? { ...item, color: activeColor === PAINT_CLEAR ? null : activeColor } : item))); return; }
+                        if (isPaintMode && activeColor !== null) {
+                          applySwatchColorToSceneProps(p.id);
+                          return;
+                        }
                         if (isPropsMode) { setSelectedScenePropId(p.id); }
-                      }} withTransformControl={isPropsMode && selectedScenePropId === p.id} />;
+                      }} withTransformControl={isPropsMode && selectedScenePropId === p.id && activeTool !== TOOLS.PIPE_RUN} />;
                       return null;
                     })}
                     {sceneModels.map((model) => (
                       <Suspense key={model.id} fallback={null}>
                         {model.type === 'TEST_WEIGHT' ? (
-                          <group
+                          <TouchHoldGroup
                             userData={{ modelId: model.id }}
                             position={model.position}
                             rotation={model.rotation || [0, 0, 0]}
                             quaternion={model.quaternion || [0, 0, 0, 1]}
+                            getClientPoint={getClientPoint}
                             onContextMenu={(e) => handleRightClick(e, model.id, 'model')}
+                            holdDisabled={isPaintMode && activeColor !== null}
                             onPointerDown={(e) => handleSceneModelPointerDown(model.id, e)}
                             onPointerMove={(e) => handleSceneModelPointerMove(model.id, e)}
                             onPointerUp={(e) => handleSceneModelPointerUp(model.id, e)}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (isPaintMode && activeColor !== null) {
+                                applySwatchColorToSceneModels(model.id);
+                                return;
+                              }
                               setSelectedWeightId(model.id);
                               if (isPropsMode) {
                                 selectedSceneModelIdRef.current = model.id;
@@ -4375,47 +7374,163 @@ export default function Studio() {
                               );
                             })()}
                             {isStaticsActive && (
-                              <Html position={[0, 0.08 * Math.max(0.3, Math.cbrt((model.weightValue || 100) / 100)) + 0.02, 0]} center>
-                                <div className="bg-red-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-lg">{model.weightValue || 100} kg</div>
-                              </Html>
+                              <Billboard
+                                position={[0, 0.08 * Math.max(0.3, Math.cbrt((model.weightValue || 100) / 100)) + 0.02, 0]}
+                                follow
+                              >
+                                <group raycast={() => null}>
+                                  <Text
+                                    fontSize={0.04}
+                                    color="#ffffff"
+                                    anchorX="center"
+                                    anchorY="bottom"
+                                    outlineWidth={0.02}
+                                    outlineColor="#b91c1c"
+                                  >
+                                    {`${model.weightValue || 100} kg`}
+                                  </Text>
+                                </group>
+                              </Billboard>
                             )}
-                          </group>
+                          </TouchHoldGroup>
                         ) : (
-                          <SceneModelInstance
-                            model={model}
-                            onSelect={() => {
-                              if (isPropsMode) {
-                                selectedSceneModelIdRef.current = model.id;
-                                setSelectedSceneModelId(model.id);
-                              }
-                            }}
-                            onPaint={() => { if (isPaintMode && activeColor !== null) updateSceneModel(model.id, (m) => ({...m, color: activeColor === PAINT_CLEAR ? null : activeColor}))}}
-                            activeColor={isPaintMode ? activeColor : null}
-                            onContextMenu={(e) => handleRightClick(e, model.id, 'model')}
-                            onPointerDown={(e) => handleSceneModelPointerDown(model.id, e)}
-                            onPointerMove={(e) => handleSceneModelPointerMove(model.id, e)}
-                            onPointerUp={(e) => handleSceneModelPointerUp(model.id, e)}
-                          />
+                          <>
+                            <SceneModelInstance
+                              model={model}
+                              getClientPoint={getClientPoint}
+                              touchHoldDisabled={isPaintMode && activeColor !== null}
+                              surfaceMatDef={model.librarySurfaceMaterial ? MATERIAL_DEFS[model.librarySurfaceMaterial] : null}
+                              canApplySurfaceMaterial={activeTab === TABS.MATERIALS && isStructureMode && !!selectedMaterial}
+                              onApplySurfaceMaterial={() => applySurfaceMaterialToSceneModels(model.id)}
+                              onSelect={() => {
+                                if (activeTool === TOOLS.PIPE_RUN && activeTab === TABS.PROPS) {
+                                  handlePipeRunLibraryPartPick(model.id);
+                                  return;
+                                }
+                                if (isPropsMode) {
+                                  selectedSceneModelIdRef.current = model.id;
+                                  setSelectedSceneModelId(model.id);
+                                }
+                              }}
+                              onPaint={() => { if (isPaintMode && activeColor !== null) applySwatchColorToSceneModels(model.id); }}
+                              activeColor={isPaintMode ? activeColor : null}
+                              onContextMenu={(e) => handleRightClick(e, model.id, 'model')}
+                              onPointerDown={(e) => handleSceneModelPointerDown(model.id, e)}
+                              onPointerMove={(e) => handleSceneModelPointerMove(model.id, e)}
+                              onPointerUp={(e) => handleSceneModelPointerUp(model.id, e)}
+                            />
+                            {model.infoText && selectedSceneModelId === model.id && (
+                              <Billboard
+                                follow
+                                position={[
+                                  Number(model.position?.[0] || 0),
+                                  Number((model.position?.[1] || 0) + 0.18),
+                                  Number(model.position?.[2] || 0),
+                                ]}
+                              >
+                                <group raycast={() => null}>
+                                  <Text
+                                    fontSize={0.055}
+                                    color="#1e293b"
+                                    anchorX="center"
+                                    anchorY="bottom"
+                                    maxWidth={2.6}
+                                    textAlign="left"
+                                    outlineWidth={0.012}
+                                    outlineColor="#f8fafc"
+                                    whiteSpace="pre-wrap"
+                                  >
+                                    {model.infoText}
+                                  </Text>
+                                </group>
+                              </Billboard>
+                            )}
+                          </>
                         )}
                       </Suspense>
                     ))}
+                    </group>
+                    {metaVolumeDemoEnabled && (
+                      <group position={[VOXEL_SIZE * 10, 0, 0]} raycast={() => null}>
+                        <group>
+                          <MetaVoxelCloud voxels={metaBaseVoxels} color="#64748b" />
+                        </group>
+
+                        <group position={[0, VOXEL_SIZE * 2, -VOXEL_SIZE * 2]}>
+                          <group rotation={[-THREE.MathUtils.degToRad(metaBackrestAngle), 0, 0]}>
+                            <group position={[0, 0, VOXEL_SIZE * 2]}>
+                              <MetaVoxelCloud voxels={metaBackrestVoxels} color="#0ea5e9" />
+
+                              <group position={[0, VOXEL_SIZE * 4, VOXEL_SIZE * 0.2]}>
+                                <group rotation={[-THREE.MathUtils.degToRad(metaHeadrestAngle), 0, 0]}>
+                                  <group position={[0, 0, VOXEL_SIZE * 0.8]}>
+                                    <MetaVoxelCloud voxels={metaHeadrestVoxels} color="#22c55e" />
+                                  </group>
+                                </group>
+                              </group>
+                            </group>
+                          </group>
+                        </group>
+                      </group>
+                    )}
                   </group>
                 </Suspense>
                 
                 {showFloor && !isCapturing && (
-                  <mesh userData={{ isGround: true }} rotation={[-Math.PI / 2, 0, 0]} position={[0, -VOXEL_SIZE / 2 + floorOffset, 0]} receiveShadow onClick={handleGroundClick} onPointerMove={handlePointerMove} onPointerDown={handlePointerDown} onPointerUp={handlePointerUp} onPointerOut={handlePointerOut}>
+                  <mesh userData={{ isGround: true }} rotation={[-Math.PI / 2, 0, 0]} position={[0, -VOXEL_SIZE / 2 + floorOffset, 0]} receiveShadow onClick={handleGroundClick} onDoubleClick={handleGroundDoubleClick} onPointerMove={handlePointerMove} onPointerDown={handlePointerDown} onPointerUp={handlePointerUp} onPointerOut={handlePointerOut}>
                     <planeGeometry args={[100, 100]} />
                     <meshStandardMaterial color="#f8f9fb" roughness={0.95} metalness={0.03} />
                   </mesh>
                 )}
-                {showGrid && <Grid infiniteGrid fadeDistance={45} fadeStrength={1.5} cellSize={0.075} cellColor="#d1d5db" sectionSize={0.75} sectionColor="#94a3b8" />}
+                {showGrid && (
+                  <group position={[0, -VOXEL_SIZE / 2 + floorOffset + 0.0004, 0]}>
+                    <Grid infiniteGrid fadeDistance={45} fadeStrength={1.5} cellSize={0.075} cellColor="#d1d5db" sectionSize={0.75} sectionColor="#94a3b8" />
+                    <group>
+                      <Line
+                        raycast={() => null}
+                        points={[[-GROUND_AXIS_HALF_EXTENT, 0, 0], [GROUND_AXIS_HALF_EXTENT, 0, 0]]}
+                        color="#dc2626"
+                        lineWidth={1.5}
+                        transparent
+                        opacity={0.42}
+                        depthWrite={false}
+                        toneMapped={false}
+                      />
+                      <Line
+                        raycast={() => null}
+                        points={[[0, 0, -GROUND_AXIS_HALF_EXTENT], [0, 0, GROUND_AXIS_HALF_EXTENT]]}
+                        color="#2563eb"
+                        lineWidth={1.5}
+                        transparent
+                        opacity={0.42}
+                        depthWrite={false}
+                        toneMapped={false}
+                      />
+                    </group>
+                  </group>
+                )}
+                <Suspense fallback={null}>
+                  <NavCubeGizmoHost
+                    cameraView={cameraView}
+                    orbitControlsRef={orbitControlsRef}
+                    setCameraPreset={setCameraPreset}
+                    onBeginOrbitDrag={onNavCubeBeginOrbitDrag}
+                    dragThresholdPx={VIEW_CUBE_DRAG_THRESHOLD_PX}
+                  />
+                </Suspense>
+                <ViewCubeOrbitSync resetEpoch={resetCam} cameraView={cameraView} setYaw={setViewCubeYaw} setPitch={setViewCubePitch} />
                 <OrbitControls
+                  key={isPerspective ? 'orbit-persp' : 'orbit-ortho'}
+                  ref={orbitControlsRef}
                   makeDefault
-                  enableRotate={isPerspective}
+                  enableDamping
+                  dampingFactor={0.08}
+                  enableRotate={!suppressTouchOrbitWhileBuilding}
+                  enablePan={isPerspective}
                   mouseButtons={{
                     LEFT: null,
-                    MIDDLE: THREE.MOUSE.PAN,
-                    RIGHT: isPerspective ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN
+                    MIDDLE: isPerspective ? THREE.MOUSE.PAN : THREE.MOUSE.DOLLY,
+                    RIGHT: THREE.MOUSE.ROTATE,
                   }}
                 />
             </Canvas>
@@ -4430,53 +7545,159 @@ export default function Studio() {
                 {partPlacementUi.ready ? (partPlacementUi.snapped ? 'PROP: KLICKEN ZUM SETZEN' : 'PROP: FLÄCHE ANVISIEREN...') : 'PROP WIRD GELADEN...'}
               </div>
             )}
+            {isPropsMode && !partPlacementUi.active && selectedSceneModelId && (
+              <div className="pointer-events-none absolute z-40 bottom-4 left-1/2 -translate-x-1/2 max-w-md rounded-lg border border-sky-500/40 bg-[#0f172a]/88 px-3 py-2 text-center text-[10px] font-semibold text-sky-100 shadow-lg">
+                Prop ausgewählt (Cursortasten drehen). <span className="text-white">Doppelklick auf die Bodenfläche</span> bestätigt
+                {sourceMenuId ? ' — der cyan Rahmen im Props-Menü wird ausgeblendet.' : '.'}
+              </div>
+            )}
           </div>
         </main>
 
-        <aside className="w-80 bg-[#fcfcfc] border-l border-[#e2e8f0] flex flex-col z-30 shadow-sm">
-          <div className="p-6 flex flex-col h-full gap-4">
-            <div className="bg-white rounded-lg p-5 border border-[#e2e8f0] shadow-sm">
-              <div className="text-xs font-semibold text-slate-500 mb-1">Total Cost (Est.)</div>
-              <div className="text-[28px] leading-tight font-semibold text-[#1e293b]">CHF {stats.cost.toLocaleString()}</div>
+        <aside
+          className={`bg-[var(--fabets-panel)] flex flex-col shadow-sm z-[100] ${
+            isIphoneStudioUi
+              ? iphoneSheet === 'stats'
+                ? 'fixed inset-0 w-full max-w-none border-0 flex pt-[env(safe-area-inset-top,0px)] pb-0'
+                : 'hidden'
+              : 'relative w-80 border-l border-[var(--fabets-border)] z-30'
+          }`}
+        >
+          {isIphoneStudioUi && iphoneSheet === 'stats' && (
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-3 py-2.5 bg-white">
+              <span className="text-sm font-bold text-slate-800 tracking-tight">Kosten &amp; Daten</span>
+              <button
+                type="button"
+                className="rounded-full p-2 bg-slate-100 text-slate-600 active:bg-slate-200"
+                aria-label="Schließen"
+                onClick={() => setIphoneSheet(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+          )}
+          <div
+            className={`${studioUi.panelBody} flex flex-col h-full gap-4 ${isIphoneStudioUi ? 'flex-1 min-h-0 overflow-y-auto pb-[max(1rem,env(safe-area-inset-bottom,0px))]' : ''}`}
+          >
+            <div className={studioUi.statCard}>
+              <div className={`${studioUi.helperText} font-semibold text-slate-500 mb-1`}>Total Cost (Est.)</div>
+              <div className="text-[28px] leading-tight font-bold text-[var(--fabets-on-surface)] tracking-tight">CHF {stats.cost.toLocaleString()}</div>
             </div>
 
-            <div className="bg-white border border-[#e2e8f0] rounded-lg p-5 relative overflow-hidden shadow-sm">
-              <h3 className="text-xs font-semibold text-slate-500 mb-3">Flat-Pack Logistics</h3>
+            <div className={`${studioUi.statCard} relative overflow-hidden`}>
+              <h3 className={`${studioUi.sectionLabel} mb-3 tracking-wide`}>Flat-Pack Logistics</h3>
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <div className="text-2xl font-semibold text-[#0ea5e9]">{stats.weight.toFixed(1)} <span className="text-xs text-slate-500">kg</span></div>
-                  <div className="text-[11px] text-slate-500 mt-1">Total Weight</div>
+                  <div className="flex items-baseline gap-1 flex-wrap">
+                    <span className="text-2xl font-bold text-[var(--fabets-on-surface)] tracking-tight">{stats.weight.toFixed(1)}</span>
+                    <span className="text-xs font-semibold text-sky-600">kg</span>
+                  </div>
+                  <div className={`${studioUi.helperText} text-slate-500 mt-1`}>Total Weight</div>
                 </div>
                 <div>
-                  <div className="text-2xl font-semibold text-[#0ea5e9]">{stats.volume.toFixed(1)} <span className="text-xs text-slate-500">L</span></div>
-                  <div className="text-[11px] text-slate-500 mt-1">Pack Volume</div>
+                  <div className="flex items-baseline gap-1 flex-wrap">
+                    <span className="text-2xl font-bold text-[var(--fabets-on-surface)] tracking-tight">{stats.volume.toFixed(1)}</span>
+                    <span className="text-xs font-semibold text-sky-600">L</span>
+                  </div>
+                  <div className={`${studioUi.helperText} text-slate-500 mt-1`}>Pack Volume</div>
                 </div>
               </div>
-              <button onClick={() => { setActiveTab(TABS.PROPS); setAppMode(APP_MODES.PROPS); setActiveTool(TOOLS.PLACE_PALLET); setActiveMenuProp('Euro-Palette'); }} draggable={false} onDragStart={(e) => e.preventDefault()} className={`w-full mt-4 rounded-lg border p-3.5 flex items-center justify-center gap-3 font-semibold text-sm transition-colors ${activeTool === TOOLS.PLACE_PALLET ? 'border-[#38bdf8] bg-[#eff6ff] text-[#0284c7]' : 'border-[#e2e8f0] bg-[#f8fafc] text-[#334155] hover:border-[#bae6fd] hover:text-[#0f172a]'}`}>
-                <Package size={24} />
-                <span>Euro-Palette</span>
-              </button>
             </div>
 
             <div className="flex-1 overflow-hidden flex flex-col">
-              <h3 className="text-xs font-semibold text-slate-500 mb-3">System Inventory (BOM)</h3>
-              <div className="mb-3 p-3 bg-white border border-[#e2e8f0] rounded-lg">
-                <div className="text-[11px] font-semibold text-slate-500 mb-1">Gesamtabmessungen</div>
+              <h3 className={`${studioUi.sectionLabel} mb-3 tracking-wide`}>System Inventory (BOM)</h3>
+              <div className={studioUi.insetList}>
+                <div className={`${studioUi.helperText} font-semibold text-slate-500 mb-1`}>Gesamtabmessungen</div>
+                {buildPreviewAffectsEnvelope ? (
+                  <div className="text-[10px] text-amber-800/90 mb-0.5">inkl. aktiver Bau-Vorschau</div>
+                ) : null}
                 <div className="text-sm text-slate-700">
-                  B {stats.dimensions.width.toFixed(3)} m | H {stats.dimensions.height.toFixed(3)} m | T {stats.dimensions.depth.toFixed(3)} m
+                  B {liveEnvelopeDimensions.width.toFixed(3)} m | H {liveEnvelopeDimensions.height.toFixed(3)} m | T{' '}
+                  {liveEnvelopeDimensions.depth.toFixed(3)} m
                 </div>
+                {buildBeamPreview ? (
+                  <div className="mt-1.5 text-[11px] text-amber-950/90 leading-snug">
+                    <span className="font-semibold text-amber-900">Träger (Zug)</span>:{' '}
+                    <span className="font-mono tabular-nums">{buildBeamPreview.spanMm} mm</span> Außenlänge
+                    <span className="text-slate-500">
+                      {' '}
+                      · {buildBeamPreview.cells} Zelle{buildBeamPreview.cells !== 1 ? 'n' : ''}
+                    </span>
+                  </div>
+                ) : null}
               </div>
               <div className="flex-1 overflow-y-auto space-y-2 pr-2">
-                <div className="flex items-center justify-between p-3 bg-white border border-[#e2e8f0] rounded-lg">
-                  <div className="text-xs font-semibold text-[#1e293b]">Main Frame (75mm)</div>
-                  <span className="text-xs text-[#0284c7] font-semibold">x{stats.elements}</span>
+                <div className={`flex items-center justify-between p-4 ${studioUi.card}`}>
+                  <div className={`${studioUi.helperText} font-semibold text-[var(--fabets-on-surface)]`}>Main Frame (75mm)</div>
+                  <span className="text-xs text-sky-600 font-semibold">x{stats.elements}</span>
                 </div>
               </div>
             </div>
           </div>
         </aside>
 
+        {isIphoneStudioUi && (
+          <div
+            className="flex shrink-0 items-stretch gap-1 border-t border-slate-200 bg-white px-1 pt-1 pb-[max(6px,env(safe-area-inset-bottom,0px))] z-[95] shadow-[0_-4px_14px_rgba(0,0,0,0.06)]"
+            role="toolbar"
+            aria-label="iPhone Werkzeuge"
+          >
+            <button
+              type="button"
+              onClick={() => setIphoneSheet((s) => (s === 'nav' ? null : 'nav'))}
+              className={`flex-1 flex flex-col items-center justify-center gap-0.5 rounded-xl py-2 text-[9px] font-bold uppercase tracking-tight transition-colors ${
+                iphoneSheet === 'nav' ? 'bg-blue-50 text-blue-600' : 'text-slate-600 active:bg-slate-100'
+              }`}
+            >
+              <Folder size={20} strokeWidth={2} />
+              Menü
+            </button>
+            <button
+              type="button"
+              onClick={() => setIphoneSheet((s) => (s === 'stats' ? null : 'stats'))}
+              className={`flex-1 flex flex-col items-center justify-center gap-0.5 rounded-xl py-2 text-[9px] font-bold uppercase tracking-tight transition-colors ${
+                iphoneSheet === 'stats' ? 'bg-blue-50 text-blue-600' : 'text-slate-600 active:bg-slate-100'
+              }`}
+            >
+              <Package size={20} strokeWidth={2} />
+              Daten
+            </button>
+          </div>
+        )}
+
       </div>
+      {isAdminUploadsEnabled && fabetsMenuEditTarget && (
+        <FabetsMenuEntityEditor
+          target={fabetsMenuEditTarget}
+          onClose={() => setFabetsMenuEditTarget(null)}
+          wpApiBaseUrl={wpApiBaseUrl}
+          wpApiKey={WP_API_KEY}
+          onRefreshParts={refetchPartLibrary}
+          setCatalog={setCatalog}
+          setTextureCatalog={setTextureCatalog}
+          setCustomLibraryParts={setCustomLibraryParts}
+          setSubgroupCategories={setSubgroupCategories}
+          setSubgroupModules={setSubgroupModules}
+          setDemoProjects={setDemoProjects}
+          setVoxelBuildMenu={setVoxelBuildMenu}
+          handleDeleteSubgroupModule={handleDeleteSubgroupModule}
+          handleDeleteSubgroupCategory={handleDeleteSubgroupCategory}
+          wpProjectsEndpoint={wpProjectsEndpoint}
+          fetchDemoProjectsFromWp={fetchDemoProjectsFromWp}
+        />
+      )}
+      {enableFabetsAdminSweeper && (
+        <FabetsAdminSweeper
+          wpApiBaseUrl={wpApiBaseUrl}
+          wpProjectsEndpoint={wpProjectsEndpoint}
+          configuredApiKey={WP_API_KEY}
+          demoProjects={demoProjects}
+          onRefreshDemos={fetchDemoProjectsFromWp}
+          onRefreshParts={refetchPartLibrary}
+          onClearBaugruppen={clearLocalBaugruppenForAdmin}
+          onClearCustomParts={clearLocalCustomPartsForAdmin}
+        />
+      )}
     </div>
   );
 }

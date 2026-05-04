@@ -1,0 +1,50 @@
+/**
+ * Erscheinungsbilder: nur Variablen pro data-fabets-theme auf <html> setzen.
+ * Neue Stitch-Variante: Eintrag in fabetsThemeIds.js + Block hier + kurz in Studio testen.
+ */
+
+:root,
+[data-fabets-theme='fabets-stitch'] {
+  --fabets-app-bg: #f6fafe;
+  --fabets-viewport-bg: #f0f4f8;
+  --fabets-on-surface: #171c1f;
+  --fabets-on-surface-variant: #434655;
+  --fabets-primary: #004ac6;
+  --fabets-panel: #ffffff;
+  --fabets-border: #e2e8f0;
+  --fabets-card-hover-border: #bfdbfe;
+  --fabets-nav-muted: #94a3b8;
+  --fabets-nav-active-bg: #eff6ff;
+  --fabets-nav-active-border: #2563eb;
+  --fabets-nav-active-text: #2563eb;
+}
+
+[data-fabets-theme='fabets-ember'] {
+  --fabets-app-bg: #fffbeb;
+  --fabets-viewport-bg: #fef3c7;
+  --fabets-on-surface: #1c1917;
+  --fabets-on-surface-variant: #57534e;
+  --fabets-primary: #b45309;
+  --fabets-panel: #ffffff;
+  --fabets-border: #e7e5e4;
+  --fabets-card-hover-border: #fcd34d;
+  --fabets-nav-muted: #a8a29e;
+  --fabets-nav-active-bg: #fff7ed;
+  --fabets-nav-active-border: #ea580c;
+  --fabets-nav-active-text: #c2410c;
+}
+
+[data-fabets-theme='fabets-graphite'] {
+  --fabets-app-bg: #f1f5f9;
+  --fabets-viewport-bg: #e2e8f0;
+  --fabets-on-surface: #0f172a;
+  --fabets-on-surface-variant: #475569;
+  --fabets-primary: #0369a1;
+  --fabets-panel: #f8fafc;
+  --fabets-border: #cbd5e1;
+  --fabets-card-hover-border: #7dd3fc;
+  --fabets-nav-muted: #64748b;
+  --fabets-nav-active-bg: #e0f2fe;
+  --fabets-nav-active-border: #0284c7;
+  --fabets-nav-active-text: #0369a1;
+}
