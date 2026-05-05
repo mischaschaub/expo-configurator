@@ -1,9 +1,10 @@
 ﻿import React, { useState, useMemo, Suspense, useEffect, useRef, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { Canvas, useThree, useFrame } from '@react-three/fiber';
 import { OrbitControls, ContactShadows, Billboard, Text, useGLTF, useTexture, useVideoTexture, PerspectiveCamera, OrthographicCamera, Environment, Grid, Line, TransformControls, Edges } from '@react-three/drei';
 import * as THREE from 'three';
 import { USDZExporter } from 'three/examples/jsm/exporters/USDZExporter';
-import { Folder, Palette, Armchair, Package, UserRound, Lamp, Anchor, WandSparkles, Scissors, FileDown, Link2, Layers, X } from 'lucide-react';
+import { Folder, Palette, Armchair, Package, UserRound, Lamp, Anchor, WandSparkles, Scissors, FileDown, Link2, Layers, X, Images, Camera, Download } from 'lucide-react';
 import { jsPDF } from "jspdf";
 
 import { detectIphoneStudio } from '../utils/detectIphoneStudio';
@@ -112,6 +113,34 @@ const mirrorQuaternionXZ = (qArr, mirrorX, mirrorZ) => {
   const nq = new THREE.Quaternion().setFromRotationMatrix(out);
   return [nq.x, nq.y, nq.z, nq.w].map((n) => Number(Number(n).toFixed(6)));
 };
+
+/** Quaternion der „Lead“-Seite eines gespiegelten Menü-Props (Ausgangslage eines Klons ist mirror(lead)). */
+function menuPartMirrorPrimaryQuaternionFromMember(model) {
+  const qArr = Array.isArray(model?.quaternion) ? model.quaternion : [0, 0, 0, 1];
+  let q = new THREE.Quaternion(Number(qArr[0]), Number(qArr[1]), Number(qArr[2]), Number(qArr[3]));
+  if (!Number.isFinite(q.w) || q.lengthSq() < 1e-10) q.identity();
+  q.normalize();
+  if (!model?.mirrorMenuPartGroupId || model.mirrorMenuPartLead) return q;
+  const [nx, ny, nz, nw] = mirrorQuaternionXZ([q.x, q.y, q.z, q.w], !!model.mirrorMenuPartMx, !!model.mirrorMenuPartMz);
+  const out = new THREE.Quaternion(nx, ny, nz, nw);
+  if (!Number.isFinite(out.w) || out.lengthSq() < 1e-10) return q;
+  out.normalize();
+  return out;
+}
+
+function sceneModelApplyAxisStepQuaternion(q, direction, axis) {
+  const ax =
+    axis === 'x'
+      ? new THREE.Vector3(1, 0, 0)
+      : axis === 'z'
+        ? new THREE.Vector3(0, 0, 1)
+        : new THREE.Vector3(0, 1, 0);
+  const delta = new THREE.Quaternion().setFromAxisAngle(ax, direction * (Math.PI / 2));
+  const out = q.clone();
+  out.normalize();
+  out.premultiply(delta);
+  return out.normalize();
+}
 const snapToGrid = (val) => Math.round(val / GRID) * GRID;
 const MODULE_PRICES_BY_SCALE = { 1: 5, 2: 10, 4: 20 };
 const CHROME_COLOR = '#cccccc';
@@ -119,12 +148,221 @@ const PAINT_CLEAR = '__paint_clear__';
 const PAINT_COLORS = ['#808080', '#ffffff', CHROME_COLOR, '#111827', '#2563eb', '#22c55e', '#ef4444'];
 const PAINT_SWATCHES = [...PAINT_COLORS.map((color) => ({ id: color, color, type: 'color' })), { id: PAINT_CLEAR, type: 'clear', label: 'Entfärben' }];
 const PANEL_SIZE = 0.073;     
-const PANEL_THICKNESS = 0.0025; 
+const PANEL_THICKNESS = 0.0025;
+
+/**
+ * CRA bakes `PUBLIC_URL` at build time. Auf WordPress/Embed kann der Deploy-Pfad abweichen —
+ * sonst sind `/textures/`, `/video/` und Manifest-URLs falsch (404 → kein PNG/MP4-Mapping).
+ *
+ * Reihenfolge Override: `window.__FABETS_PUBLIC_ROOT__` (String) oder
+ * `<meta name="fabets-public-root" content="…/expo-configurator">` dann Build-Env
+ * `REACT_APP_FABETS_PUBLIC_ROOT`, dann Heuristik anhand geladener `script src`/`link href`
+ * vor `/static/js/` bzw. `/static/css/` (CRA), Fallback `PUBLIC_URL`.
+ */
+function readFabetsPublicRootFromMeta() {
+  if (typeof document === 'undefined') return '';
+  const m = document.querySelector('meta[name="fabets-public-root"]');
+  return (m?.getAttribute('content') || '').trim().replace(/\/+$/, '');
+}
+
+/** CRA `PUBLIC_URL` oder Meta ohne führenden Slash → Browser löst relativ → `…/screen.mp4` statt Unterordner-Asset-Pfad. */
+function sanitizeFabetsPublicRoot(root) {
+  const s = String(root || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  return s.startsWith('/') ? s : `/${s}`;
+}
+
+function getRuntimePublicRoot() {
+  const fallbackPublicUrl = sanitizeFabetsPublicRoot(String(process.env.PUBLIC_URL || ''));
+  const envRoot = sanitizeFabetsPublicRoot(String(process.env.REACT_APP_FABETS_PUBLIC_ROOT || '').trim());
+  if (typeof window === 'undefined') return envRoot || fallbackPublicUrl;
+
+  try {
+    const fromGlobal = sanitizeFabetsPublicRoot(
+      typeof window.__FABETS_PUBLIC_ROOT__ === 'string' ? String(window.__FABETS_PUBLIC_ROOT__).trim() : '',
+    );
+    if (fromGlobal) return fromGlobal;
+    const fromMeta = sanitizeFabetsPublicRoot(readFabetsPublicRootFromMeta());
+    if (fromMeta) return fromMeta;
+    if (envRoot) return envRoot;
+
+    const markers = ['/static/js/', '/static/css/'];
+
+    const toAbsHref = (raw) => {
+      if (!raw || String(raw).startsWith('data:')) return '';
+      try {
+        return /^https?:\/\//i.test(raw) ? raw : new URL(raw, window.location.href).href;
+      } catch (_) {
+        return '';
+      }
+    };
+
+    const baseFromMarkedUrl = (abs) => {
+      if (!abs) return '';
+      for (const marker of markers) {
+        const ix = abs.indexOf(marker);
+        if (ix !== -1) {
+          const base = sanitizeFabetsPublicRoot(abs.slice(0, ix));
+          if (base) return base;
+        }
+      }
+      return '';
+    };
+
+    const scripts = document.getElementsByTagName('script');
+    for (let i = scripts.length - 1; i >= 0; i--) {
+      const base = baseFromMarkedUrl(toAbsHref(scripts[i].getAttribute('src')));
+      if (base) return base;
+    }
+    const links = document.getElementsByTagName('link');
+    for (let i = links.length - 1; i >= 0; i--) {
+      const base = baseFromMarkedUrl(toAbsHref(links[i].getAttribute('href')));
+      if (base) return base;
+    }
+
+    for (let i = scripts.length - 1; i >= 0; i--) {
+      const abs = toAbsHref(scripts[i].getAttribute('src'));
+      if (!abs || !/\/main\.[a-z0-9]+\.js(\?|$)/i.test(abs)) continue;
+      const parent = sanitizeFabetsPublicRoot(abs.replace(/\/[^/]+$/, ''));
+      if (parent) return parent;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return fallbackPublicUrl;
+}
+
+/** Gleiche Origin wie diese Seite — WordPress gibt die Basis per Plugin-<meta name="fabets-wp-rest-base"> aus. */
+function readFabetsWpRestBaseFromMeta() {
+  if (typeof document === 'undefined') return '';
+  const m = document.querySelector('meta[name="fabets-wp-rest-base"]');
+  return (m?.getAttribute('content') || '').trim();
+}
+
+/**
+ * WordPress-Standard: `<link rel="https://api.w.org/" href="…/wp-json/">` (oft zuverlässiger als Nur-Origin wenn WP im Unterordner liegt).
+ */
+function readFabetsWpDiscoveryRestBaseFromDom() {
+  if (typeof document === 'undefined') return '';
+  const selectors = ['link[rel="https://api.w.org/"]', 'link[rel="https://api.w.org"]'];
+  for (let i = 0; i < selectors.length; i++) {
+    const link = document.querySelector(selectors[i]);
+    const href = (link?.getAttribute('href') || '').trim().replace(/\/+$/, '');
+    if (href) return href;
+  }
+  return '';
+}
+
+const fabetsWpConsoleWarnOnceMarks = {};
+
+/** Einmal-Hinweise (bei React 18 StrictMode kein Spam aus doppelten Effektläufen mit gleicher Logik möglichst vermeiden). */
+function fabetsWpWarnOnce(key, ...args) {
+  if (fabetsWpConsoleWarnOnceMarks[key]) return;
+  fabetsWpConsoleWarnOnceMarks[key] = true;
+  console.warn('[Fabets WP]', ...args);
+}
+
+/** Für Texturen/Video: gleiche Origin wie die eingebettete App (kein CORS-Zwang). */
+function isFabetsAssetSamePageOrigin(textureUrlHref) {
+  if (typeof window === 'undefined' || !textureUrlHref) return false;
+  try {
+    return new URL(textureUrlHref, window.location.href).origin === window.location.origin;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** three TextureLoader: `anonymous` erzwingt CORS-Antworten — viele WP-Hosts senden keine → lieber nur bei Fremdorigin. */
+function textureLoaderCrossOriginForUrl(texUrlHref) {
+  return isFabetsAssetSamePageOrigin(texUrlHref) ? undefined : 'anonymous';
+}
+
+/** Basis + relativer Pfad ohne doppelte „//“ (außer nach https://). */
+function joinFabetsPublicBaseAndRelative(root, relativePath) {
+  const r = String(root || '').trim().replace(/\/+$/, '');
+  const p = String(relativePath || '').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!p) return r || '';
+  if (!r) return `/${p}`;
+  return `${r}/${p}`;
+}
+
+/**
+ * Kommas, Leerzeichen, nicht-ASCII in `public/`-Pfaden: unbearbeitet liefern manche Hosts 404.
+ * Pro URL-Segment encodieren (vermeidet Doppel-Encoding mittels decodeURIComponent).
+ */
+function encodeFabetsPublicPathSegments(relativeSlashPath) {
+  const raw = String(relativeSlashPath || '').replace(/^\/+/, '');
+  if (!raw) return '';
+  return raw
+    .split('/')
+    .filter((seg) => seg.length > 0)
+    .map((seg) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(seg));
+      } catch (_) {
+        return encodeURIComponent(seg);
+      }
+    })
+    .join('/');
+}
+
+/** Statische Assets unter `public/` (ohne führenden Slash im Argument). */
+function publicAsset(relativePath) {
+  const p = encodeFabetsPublicPathSegments(String(relativePath || '').replace(/^\/+/, ''));
+  const root = getRuntimePublicRoot();
+  if (!p) return root || '';
+  return joinFabetsPublicBaseAndRelative(root, p);
+}
+
+/** Videodateien liegen unter `public/video/`; Katalog-Altwerte wie `/screen.mp4` ohne Ordnerprefix. */
+function resolveFabetsVideoSrc(path) {
+  const value = String(path || '').trim();
+  if (!value) return '';
+  if (/^(blob:|data:|https?:\/\/)/i.test(value)) return value;
+  const rel = value.replace(/^\/+/, '');
+  if (!rel.includes('/')) return publicAsset(`video/${rel}`);
+  return publicAsset(rel);
+}
+
+/** `REACT_APP_WP_URL` ohne `/wp-json` → korrekte REST-Basis wie `origin` + optional Subdir + `/wp-json`. */
+function normalizeFabetsWpRestBase(raw) {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const u = new URL(withProto);
+    const marker = '/wp-json';
+    const p = u.pathname || '';
+    const ix = p.indexOf(marker);
+    if (ix >= 0) {
+      const basePath = p.slice(0, ix + marker.length).replace(/\/{2,}/g, '/');
+      return `${u.origin}${basePath}`.replace(/\/+$/, '');
+    }
+    const pathPrefix = p.replace(/\/+$/, '');
+    const joined = `${pathPrefix}/wp-json`.replace(/\/{2,}/g, '/');
+    return `${u.origin}${joined}`.replace(/\/+$/, '');
+  } catch (_) {
+    return trimmed;
+  }
+}
+
+/**
+ * CRA + setupProxy (`/wp-json-proxy`): gibt es nur bei `npm start`, nicht beim gehosteten `build/`.
+ * In Production darf diese Build-Variable die echte Basis (meta / Discovery / Absolute URL) nicht überschreiben.
+ */
+function isWpJsonProxyDevStubOnly(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return s === '/wp-json-proxy' || s.startsWith('/wp-json-proxy/');
+}
+
 const resolveTextureSrc = (path) => {
   const value = String(path || '').trim();
   if (!value) return '';
   if (/^(blob:|data:|https?:\/\/)/i.test(value)) return value;
-  return process.env.PUBLIC_URL + '/textures/' + value;
+  const base = value.includes('/') ? value.slice(value.lastIndexOf('/') + 1) : value;
+  const mapped = LEGACY_TEXTURE_FILE_ALIASES[value] || LEGACY_TEXTURE_FILE_ALIASES[base] || value;
+  return publicAsset(`textures/${mapped}`);
 };
 
 /** Menükachel „Basis-Träger (Voxel)“ – statisches Bild unter public/textures/ */
@@ -217,7 +455,14 @@ const FABETS_CUSTOM_PARTS_DB = 'fabets-studio-v1';
 const FABETS_CUSTOM_PARTS_STORE = 'customLibraryParts';
 const SUBGROUP_CATEGORIES_STORE = 'subgroupCategories';
 const SUBGROUP_MODULES_STORE = 'subgroupModules';
-const FABETS_STUDIO_DB_VERSION = 2;
+const SCENE_RENDER_GALLERY_IDB_STORE = 'sceneRenderGallery';
+const MENU_EDITOR_NAMES_STORE = 'fabetsMenuEditorNames';
+const MENU_EDITOR_NAMES_DOC_ID = 'menuLabels';
+const FABETS_STUDIO_DB_VERSION = 4;
+
+/** Pro Seiten-Reload nur einmal (Strict-Mode-sicher): eingebettete Demo-Baugruppen nachladen */
+let pitchDemoAssembliesHydrated = false;
+let pitchDemoRenderGalleryHydrated = false;
 
 function idbGetAllFromStore(db, storeName) {
   return new Promise((resolve, reject) => {
@@ -337,6 +582,70 @@ function collectPipeRunsForBaugruppe(allRuns, bounds) {
     .map((r) => JSON.parse(JSON.stringify(r)));
 }
 
+/** Voxelauswahl + Umfeld-Rand wie beim Modul-Speichern — für lineares Duplizieren ohne DB */
+function buildBaugruppeSnapshotFromSelectionIds(voxelRows, voxelIdsArray, paintedFacesAll, sceneModelsAll, scenePropsAll, pipeRunsAll) {
+  const idSet = new Set(voxelIdsArray);
+  const snapVoxels = voxelRows.filter((v) => idSet.has(v.id)).map((v) => JSON.parse(JSON.stringify(v)));
+  if (!snapVoxels.length) return null;
+  const faces = {};
+  for (const vid of idSet) {
+    const prefix = `${vid}-`;
+    for (const [k, val] of Object.entries(paintedFacesAll)) {
+      if (k.startsWith(prefix)) faces[k] = JSON.parse(JSON.stringify(val));
+    }
+  }
+  const bbox0 = axisBoundsFromVoxels(voxelRows, idSet);
+  const bounds = bbox0 ? expandAxisBounds(bbox0, BAUGRUPPE_SCENE_MARGIN) : null;
+  const snapSceneModels = bounds ? collectSceneModelsForBaugruppe(sceneModelsAll, bounds) : [];
+  const snapSceneProps = bounds ? collectScenePropsForBaugruppe(scenePropsAll, bounds) : [];
+  const snapPipeRuns = bounds ? collectPipeRunsForBaugruppe(pipeRunsAll, bounds) : [];
+  return {
+    voxels: snapVoxels,
+    paintedFaces: faces,
+    sceneModels: snapSceneModels,
+    sceneProps: snapSceneProps,
+    pipeRuns: snapPipeRuns,
+  };
+}
+
+function roundPositionsVec3(arr) {
+  if (!Array.isArray(arr) || arr.length < 3) return arr;
+  return [Number(Number(arr[0]).toFixed(4)), Number(Number(arr[1]).toFixed(4)), Number(Number(arr[2]).toFixed(4))];
+}
+
+/** Verschiebt Snapshot (gleiche IDs) — vor remapBaugruppeForInsert mehrfach anwenden */
+function translateBaugruppeSnapshot(snapshot, dx, dy, dz) {
+  const out = {
+    voxels: (snapshot.voxels || []).map((v) => ({
+      ...v,
+      position: roundPositionsVec3([v.position[0] + dx, v.position[1] + dy, v.position[2] + dz]),
+    })),
+    paintedFaces: JSON.parse(JSON.stringify(snapshot.paintedFaces || {})),
+    sceneModels: (snapshot.sceneModels || []).map((m) => ({
+      ...m,
+      position: Array.isArray(m.position) ? roundPositionsVec3([m.position[0] + dx, m.position[1] + dy, m.position[2] + dz]) : m.position,
+    })),
+    sceneProps: (snapshot.sceneProps || []).map((p) => ({
+      ...p,
+      position: Array.isArray(p.position) ? roundPositionsVec3([p.position[0] + dx, p.position[1] + dy, p.position[2] + dz]) : p.position,
+    })),
+    pipeRuns: (snapshot.pipeRuns || []).map((r) => ({
+      ...r,
+      a: Array.isArray(r.a) ? roundPositionsVec3([r.a[0] + dx, r.a[1] + dy, r.a[2] + dz]) : r.a,
+      b: Array.isArray(r.b) ? roundPositionsVec3([r.b[0] + dx, r.b[1] + dy, r.b[2] + dz]) : r.b,
+    })),
+  };
+  return out;
+}
+
+/** Äußerer Abstand der Auswahl entlang Weltachse — für kopienfreies Stapeln ohne Überlappung */
+function baugruppeSpanAlongAxisChar(bounds, axisChar) {
+  if (!bounds) return GRID;
+  if (axisChar === 'x') return Math.max(bounds.maxX - bounds.minX, GRID * 0.01);
+  if (axisChar === 'y') return Math.max(bounds.maxY - bounds.minY, GRID * 0.01);
+  return Math.max(bounds.maxZ - bounds.minZ, GRID * 0.01);
+}
+
 /** Voxel-Gesichtsfelder + 3D-Modelle + Szene-Props + Rohre mit neuen IDs */
 function remapBaugruppeForInsert(snapshot) {
   const vox = remapSubgroupSnapshot(snapshot);
@@ -354,6 +663,11 @@ function remapBaugruppeForInsert(snapshot) {
       if (nm) copy.hingeLink = { ...hl, masterId: nm };
       else delete copy.hingeLink;
     }
+    delete copy.placementMode;
+    delete copy.mirrorMenuPartGroupId;
+    delete copy.mirrorMenuPartLead;
+    delete copy.mirrorMenuPartMx;
+    delete copy.mirrorMenuPartMz;
     return copy;
   });
   const propIdMap = new Map();
@@ -395,8 +709,179 @@ function openFabetsStudioIdb() {
       if (!db.objectStoreNames.contains(SUBGROUP_MODULES_STORE)) {
         db.createObjectStore(SUBGROUP_MODULES_STORE, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(SCENE_RENDER_GALLERY_IDB_STORE)) {
+        db.createObjectStore(SCENE_RENDER_GALLERY_IDB_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(MENU_EDITOR_NAMES_STORE)) {
+        db.createObjectStore(MENU_EDITOR_NAMES_STORE, { keyPath: 'id' });
+      }
     };
   });
+}
+
+function mergeSceneRenderGalleryById(a, b) {
+  const map = new Map();
+  for (const x of a || []) {
+    if (x && typeof x.id === 'string') map.set(x.id, x);
+  }
+  for (const y of b || []) {
+    if (!y || typeof y.id !== 'string') continue;
+    const cur = map.get(y.id);
+    const yT = typeof y.createdAt === 'number' ? y.createdAt : 0;
+    const cT = cur && typeof cur.createdAt === 'number' ? cur.createdAt : 0;
+    if (!cur || yT >= cT) map.set(y.id, y);
+  }
+  return [...map.values()].sort((u, v) => (v.createdAt || 0) - (u.createdAt || 0));
+}
+
+async function loadSceneRenderGalleryFromIdb() {
+  const db = await openFabetsStudioIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SCENE_RENDER_GALLERY_IDB_STORE, 'readonly');
+    const req = tx.objectStore(SCENE_RENDER_GALLERY_IDB_STORE).getAll();
+    req.onsuccess = () => {
+      const rows = req.result || [];
+      const out = [];
+      for (const entry of rows) {
+        if (!entry || typeof entry.id !== 'string' || typeof entry.image !== 'string') continue;
+        if (!String(entry.image).startsWith('data:image/')) continue;
+        const hasAlpha = entry.hasAlpha === true || String(entry.image).startsWith('data:image/png');
+        out.push({
+          id: entry.id,
+          image: entry.image,
+          createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
+          hasAlpha: !!hasAlpha,
+        });
+      }
+      resolve(out);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function persistSceneRenderGalleryToIdb(items) {
+  const db = await openFabetsStudioIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SCENE_RENDER_GALLERY_IDB_STORE, 'readwrite');
+    const store = tx.objectStore(SCENE_RENDER_GALLERY_IDB_STORE);
+    store.clear();
+    for (const it of items) {
+      if (!it?.id || typeof it.image !== 'string' || !String(it.image).startsWith('data:image/')) continue;
+      store.put({
+        id: it.id,
+        image: it.image,
+        createdAt: typeof it.createdAt === 'number' ? it.createdAt : Date.now(),
+        hasAlpha: !!it.hasAlpha,
+      });
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function emptyMenuEditorNameMaps() {
+  return { catalogMaterialNames: {}, textureNames: {} };
+}
+
+async function loadMenuEditorNamesFromIdb() {
+  const db = await openFabetsStudioIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(MENU_EDITOR_NAMES_STORE, 'readonly');
+    const req = tx.objectStore(MENU_EDITOR_NAMES_STORE).get(MENU_EDITOR_NAMES_DOC_ID);
+    req.onsuccess = () => {
+      const row = req.result;
+      if (!row || typeof row !== 'object') {
+        resolve(emptyMenuEditorNameMaps());
+        return;
+      }
+      resolve({
+        catalogMaterialNames:
+          row.catalogMaterialNames && typeof row.catalogMaterialNames === 'object' ? { ...row.catalogMaterialNames } : {},
+        textureNames: row.textureNames && typeof row.textureNames === 'object' ? { ...row.textureNames } : {},
+      });
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function persistMenuEditorNamesToIdb(names) {
+  const db = await openFabetsStudioIdb();
+  const payload = emptyMenuEditorNameMaps();
+  if (names && typeof names === 'object') {
+    if (names.catalogMaterialNames && typeof names.catalogMaterialNames === 'object') {
+      payload.catalogMaterialNames = { ...names.catalogMaterialNames };
+    }
+    if (names.textureNames && typeof names.textureNames === 'object') {
+      payload.textureNames = { ...names.textureNames };
+    }
+  }
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(MENU_EDITOR_NAMES_STORE, 'readwrite');
+    tx.objectStore(MENU_EDITOR_NAMES_STORE).put({
+      id: MENU_EDITOR_NAMES_DOC_ID,
+      catalogMaterialNames: payload.catalogMaterialNames,
+      textureNames: payload.textureNames,
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function parseStudioConfigGetResponse(payload) {
+  if (!payload || !payload.ok || !payload.menuLabels || typeof payload.menuLabels !== 'object') return null;
+  const ml = payload.menuLabels;
+  return {
+    maps: {
+      catalogMaterialNames:
+        ml.catalogMaterialNames && typeof ml.catalogMaterialNames === 'object' ? { ...ml.catalogMaterialNames } : {},
+      textureNames: ml.textureNames && typeof ml.textureNames === 'object' ? { ...ml.textureNames } : {},
+    },
+    updatedAt: typeof payload.updatedAt === 'number' ? payload.updatedAt : 0,
+  };
+}
+
+async function fabetsRestPutStudioConfig(endpoint, apiKey, menuLabels) {
+  const body = JSON.stringify({
+    menuLabels: {
+      catalogMaterialNames: menuLabels.catalogMaterialNames || {},
+      textureNames: menuLabels.textureNames || {},
+    },
+  });
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Fabets-Key': apiKey,
+  };
+  let res = await fetch(endpoint, { method: 'PUT', headers, body });
+  if (res.status === 405 || res.status === 501) {
+    res = await fetch(`${endpoint.replace(/\/+$/, '')}/update`, { method: 'POST', headers, body });
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function mergeCatalogMaterialDisplayNames(materials, nameById) {
+  if (!Array.isArray(materials) || !nameById || !Object.keys(nameById).length) return materials || [];
+  return materials.map((mat) => {
+    const nm = nameById[mat.id];
+    if (nm == null || String(nm).trim() === '') return mat;
+    return { ...mat, name: String(nm).trim() };
+  });
+}
+
+function mergeTextureCatalogDisplayNames(texCat, nameById) {
+  if (!texCat?.categories || !nameById || !Object.keys(nameById).length) return texCat;
+  return {
+    ...texCat,
+    categories: texCat.categories.map((c) => ({
+      ...c,
+      items: (c.items || []).map((it) => {
+        const nm = nameById[it.id];
+        if (nm == null || String(nm).trim() === '') return it;
+        return { ...it, name: String(nm).trim() };
+      }),
+    })),
+  };
 }
 
 async function persistCustomLibraryPartsToIdb(parts) {
@@ -708,6 +1193,26 @@ const TOOLS = {
   PIPE_RUN: 'pipe_run'
 };
 
+/**
+ * Vormals Platzhalter-*.jpg — die gibt es nicht mehr im Repo (`prebuild` + manifest nutzen nur public/textures/**.png`).
+ * Für erste Frames, fehlgeschlagene Manifest-Ladung und alte gespeicherte Szenen: echte Dateien unter public/textures/.
+ */
+const DEFAULT_TEX_STRUKT = {
+  wood: 'Strukturen/02aeec35-fac4-4c8f-80cf-860cd475437e.png',
+  mesh: 'Strukturen/04c9279d-ed73-4faa-83fa-0ce9a654bdeb.png',
+  ceramic: 'Strukturen/07d50173-224b-401b-8472-f825916ee3f2.png',
+  acoustic: 'Strukturen/0d22c660-3e91-4ff9-b2f0-7305ab2cbe31.png',
+  led: 'Strukturen/162bcd3d-2eee-4615-a779-4507c3cbfc2f.png',
+};
+
+const LEGACY_TEXTURE_FILE_ALIASES = {
+  'wood.jpg': DEFAULT_TEX_STRUKT.wood,
+  'mesh.jpg': DEFAULT_TEX_STRUKT.mesh,
+  'ceramic.jpg': DEFAULT_TEX_STRUKT.ceramic,
+  'acoustic.jpg': DEFAULT_TEX_STRUKT.acoustic,
+  'led.jpg': DEFAULT_TEX_STRUKT.led,
+};
+
 const DEFAULT_CATALOG = {
   structure: [],
   panelForms: [
@@ -715,12 +1220,12 @@ const DEFAULT_CATALOG = {
     { id: 'panel_pillow', name: 'Pillow Soft', category: 'panelForm', shape: 'pillow', glb: '/kissen.glb', price: 8, description: 'Weiches Kissen-Panel', tags: ['panel', 'shape', 'soft'] }
   ],
   materials: [
-    { id: 'oak_veneer', name: 'Oak Veneer', type: 'standard', category: 'Holz & Natur', color: '#8b5a2b', texture: 'wood.jpg', roughness: 0.8, metalness: 0.0, thumb: 'wood.jpg', price: 18.0, unit: 'm2', tags: ['wood', 'natural'] },
-    { id: 'mesh_metal', name: 'Metal Mesh', type: 'standard', category: 'Metall & Industrial', color: '#666666', texture: 'mesh.jpg', roughness: 0.4, metalness: 0.8, transparent: true, opacity: 0.6, thumb: 'mesh.jpg', price: 12.0, unit: 'm2', tags: ['mesh', 'industrial'] },
-    { id: 'ceramic_matte', name: 'Ceramic Matte', type: 'standard', category: 'Mineralisch', color: '#f5fff3', texture: 'ceramic.jpg', roughness: 0.1, metalness: 0.1, thumb: 'ceramic.jpg', price: 14.0, unit: 'm2', tags: ['ceramic', 'matte'] },
-    { id: 'acoustic_felt', name: 'Acoustic Felt', type: 'standard', category: 'Stoff & Akustik', color: '#131313', texture: 'acoustic.jpg', roughness: 0.9, thumb: 'acoustic.jpg', price: 16.0, unit: 'm2', tags: ['acoustic', 'soft'] },
-    { id: 'smart_led', name: 'Smart LED', type: 'standard', category: 'Licht & Effekt', color: '#00eeff', emissive: '#00eeff', emissiveIntensity: 1, thumb: 'led.jpg', price: 22.0, unit: 'm2', tags: ['led', 'light'] },
-    { id: 'screen_1', name: 'Test Screen', type: 'video', category: 'Video Textures', src: '/screen.mp4', thumb: 'led.jpg', price: 150.0, unit: 'Stk', tags: ['video', 'screen'] }
+    { id: 'oak_veneer', name: 'Oak Veneer', type: 'standard', category: 'Holz & Natur', color: '#8b5a2b', texture: DEFAULT_TEX_STRUKT.wood, roughness: 0.8, metalness: 0.0, thumb: DEFAULT_TEX_STRUKT.wood, price: 18.0, unit: 'm2', tags: ['wood', 'natural'] },
+    { id: 'mesh_metal', name: 'Metal Mesh', type: 'standard', category: 'Metall & Industrial', color: '#666666', texture: DEFAULT_TEX_STRUKT.mesh, roughness: 0.4, metalness: 0.8, transparent: true, opacity: 0.6, thumb: DEFAULT_TEX_STRUKT.mesh, price: 12.0, unit: 'm2', tags: ['mesh', 'industrial'] },
+    { id: 'ceramic_matte', name: 'Ceramic Matte', type: 'standard', category: 'Mineralisch', color: '#f5fff3', texture: DEFAULT_TEX_STRUKT.ceramic, roughness: 0.1, metalness: 0.1, thumb: DEFAULT_TEX_STRUKT.ceramic, price: 14.0, unit: 'm2', tags: ['ceramic', 'matte'] },
+    { id: 'acoustic_felt', name: 'Acoustic Felt', type: 'standard', category: 'Stoff & Akustik', color: '#131313', texture: DEFAULT_TEX_STRUKT.acoustic, roughness: 0.9, thumb: DEFAULT_TEX_STRUKT.acoustic, price: 16.0, unit: 'm2', tags: ['acoustic', 'soft'] },
+    { id: 'smart_led', name: 'Smart LED', type: 'standard', category: 'Licht & Effekt', color: '#00eeff', emissive: '#00eeff', emissiveIntensity: 1, thumb: DEFAULT_TEX_STRUKT.led, price: 22.0, unit: 'm2', tags: ['led', 'light'] },
+    { id: 'screen_1', name: 'Test Screen', type: 'video', category: 'Video Textures', src: 'video/screen.mp4', thumb: DEFAULT_TEX_STRUKT.led, price: 150.0, unit: 'Stk', tags: ['video', 'screen'] }
   ],
   props: [
     { id: 'panel_flat_prop', name: 'Flat Panel', category: 'prop', type: 'panel', glb: '/onevoxel.glb', price: 0, dimensions: { x: 0.075, y: 0.075, z: 0.0025 }, tags: ['panel', 'flat'] },
@@ -730,14 +1235,147 @@ const DEFAULT_CATALOG = {
 
 const DEFAULT_TEXTURE_CATALOG = {
   categories: [
-    { id: 'holz', name: 'Holz', items: [{ id: 'wood.jpg', name: 'wood.jpg', path: 'wood.jpg' }] },
-    { id: 'metal', name: 'Metall', items: [{ id: 'mesh.jpg', name: 'mesh.jpg', path: 'mesh.jpg' }] },
-    { id: 'keramik', name: 'Keramik', items: [{ id: 'ceramic.jpg', name: 'ceramic.jpg', path: 'ceramic.jpg' }] },
-    { id: 'akustik', name: 'Akustik', items: [{ id: 'acoustic.jpg', name: 'acoustic.jpg', path: 'acoustic.jpg' }] }
+    { id: 'holz', name: 'Holz', items: [{ id: 'tex_fallback_wood', name: 'Struktur', path: DEFAULT_TEX_STRUKT.wood }] },
+    { id: 'metal', name: 'Metall', items: [{ id: 'tex_fallback_mesh', name: 'Struktur', path: DEFAULT_TEX_STRUKT.mesh }] },
+    { id: 'keramik', name: 'Keramik', items: [{ id: 'tex_fallback_ceramic', name: 'Struktur', path: DEFAULT_TEX_STRUKT.ceramic }] },
+    { id: 'akustik', name: 'Akustik', items: [{ id: 'tex_fallback_acoustic', name: 'Struktur', path: DEFAULT_TEX_STRUKT.acoustic }] }
   ]
 };
+/** Katalog-Altwerte: `/screen.mp4` oder nur `screen.mp4` → Datei liegt unter `public/video/`. */
+function sanitizeLegacyCatalogVideoMaterial(mat) {
+  if (!mat || mat.type !== 'video' || mat._fabetsVideoManifest) return mat;
+  const raw = String(mat.src || '').trim();
+  if (!raw || /^https?:|^blob:|^data:/i.test(raw)) return mat;
+  const rel = raw.replace(/^\/+/, '');
+  if (rel.includes('/')) return { ...mat, src: rel };
+  return { ...mat, src: `video/${rel}` };
+}
+
+/** Entfernt zuvor eingemischte Build-Zeit-Video-Materialien und hängt aktuelle aus video/manifest.json an. */
+function mergeVideoManifestIntoMaterials(materials, manifestVideos) {
+  const base = Array.isArray(materials)
+    ? materials.filter((m) => m && !m._fabetsVideoManifest).map(sanitizeLegacyCatalogVideoMaterial)
+    : [];
+  if (!Array.isArray(manifestVideos) || manifestVideos.length === 0) return [...base];
+  const extras = manifestVideos.map((v) => {
+    const src = String(v.src || '').replace(/^\/+/, '');
+    const rawId = String(v.id || '').replace(/^fabets_auto_vid__/, '');
+    return {
+      id: `fabets_auto_vid__${rawId || 'vid'}`,
+      name: String(v.name || v.filename || 'Video'),
+      type: 'video',
+      category: String(v.category || 'Video'),
+      src,
+      /* Kein gemeinsamer PNG-Thumbnail — Tiles zeigen echtes Preview-Video über item.src */
+      thumb: null,
+      price: 0,
+      unit: 'Stk',
+      tags: ['video', 'manifest'],
+      _fabetsVideoManifest: true,
+    };
+  });
+  return [...base, ...extras];
+}
+
+/** Stabiler Pseudozufalls-Faktor pro id (gleiche Vorschau-Zeit bei Remount/Re-Renders). */
+function fabetsStableUnitFromString(id) {
+  const s = String(id ?? '');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967296;
+}
+
+/** Linkes Materials-Menü: ein stehender Videoframe statt autoplay-Schleifen (GPU/Decode). */
+function FabetsVideoMaterialMenuPreview({ srcRelative, previewKey }) {
+  const url = resolveFabetsVideoSrc(srcRelative);
+  return (
+    <video
+      src={url}
+      muted
+      playsInline
+      preload="metadata"
+      className="h-full w-full object-cover pointer-events-none"
+      aria-hidden
+      onLoadedMetadata={(e) => {
+        const v = e.currentTarget;
+        const d = v.duration;
+        if (!Number.isFinite(d) || d <= 0.15) return;
+        const u = fabetsStableUnitFromString(previewKey);
+        try {
+          v.currentTime = Math.min(Math.max(u * d, 0.05), d - 0.05);
+        } catch {
+          /* ignore */
+        }
+      }}
+      onSeeked={(e) => {
+        e.currentTarget.pause();
+      }}
+    />
+  );
+}
+
 const DEMO_PROJECTS_STORAGE_KEY = 'fabets_demo_projects_v1';
+/** Optional: gleicher Wert wie `REACT_APP_USDZ_MAIL_API_KEY`, nur für diese Browser-Registerkarte (nicht persistent über Tabs). */
+const FABETS_SESSION_API_KEY_STORAGE = 'fabets_session_api_key_v1';
+
+function readFabetsSessionOrEnvApiKey(trimmedEnvKey) {
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem(FABETS_SESSION_API_KEY_STORAGE);
+      if (raw != null && String(raw).trim() !== '') return String(raw).trim();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return trimmedEnvKey || '';
+}
+
 const MAX_DEMO_PROJECTS = 12;
+const SCENE_RENDER_GALLERY_STORAGE_KEY = 'fabets_scene_render_gallery_v1';
+const MAX_SCENE_RENDER_GALLERY_ITEMS = 48;
+
+function parseSceneRenderGalleryFromStorage() {
+  try {
+    const raw = localStorage.getItem(SCENE_RENDER_GALLERY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (typeof entry.id !== 'string' || typeof entry.image !== 'string') continue;
+      if (!String(entry.image).startsWith('data:image/')) continue;
+      const hasAlpha = entry.hasAlpha === true || String(entry.image).startsWith('data:image/png');
+      out.push({
+        id: entry.id,
+        image: entry.image,
+        createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : Date.now(),
+        hasAlpha: !!hasAlpha,
+      });
+    }
+    return out.slice(0, MAX_SCENE_RENDER_GALLERY_ITEMS);
+  } catch (_) {
+    return [];
+  }
+}
+
+function isProbablyImageFile(file) {
+  if (!file || typeof file !== 'object') return false;
+  const t = String(file.type || '');
+  if (t.startsWith('image/')) return true;
+  return /\.(png|jpe?g|webp|gif|bmp|tif{1,2}|svg|heic|heif)$/i.test(String(file.name || ''));
+}
+
+/**
+ * Props-Suchervorschau: Ziel‑Größe in „Szene-Einheiten“ nach Fit (losgelöst von Voxel/75mm —
+ * sonst bleiben in mm/cm modellierte GLBs trotz max. Zoom mikroskopisch klein).
+ */
+const USER_MODEL_PREVIEW_TARGET_EXTENT = 1.45;
+const USER_MODEL_PREVIEW_SCALE_MIN = 1e-6;
+const USER_MODEL_PREVIEW_SCALE_MAX = 1e7;
 
 const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode = 'translate', previewLight = 1, previewLightYaw = 35 }) => {
   const gltf = useGLTF(modelUrl);
@@ -763,8 +1401,11 @@ const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode 
       const maxRawDim = Math.max(rawSize.x, rawSize.y, rawSize.z);
       if (!Number.isFinite(maxRawDim) || maxRawDim <= 0) return;
 
-      const targetSpan = VOXEL_SIZE * 0.95;
-      const fitScale = THREE.MathUtils.clamp(targetSpan / maxRawDim, 0.5, 2.0);
+      const fitScale = THREE.MathUtils.clamp(
+        USER_MODEL_PREVIEW_TARGET_EXTENT / maxRawDim,
+        USER_MODEL_PREVIEW_SCALE_MIN,
+        USER_MODEL_PREVIEW_SCALE_MAX,
+      );
       modelRef.current.scale.setScalar(fitScale);
 
       const fitBox = new THREE.Box3().setFromObject(modelRef.current);
@@ -774,7 +1415,7 @@ const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode 
       const fitSize = fitBox.getSize(new THREE.Vector3());
       const maxDim = Math.max(fitSize.x, fitSize.y, fitSize.z, 1e-6);
       const aspect = Math.max(size.width, 1) / Math.max(size.height, 1);
-      const viewHalf = Math.max(maxDim * 0.62, VOXEL_SIZE * 0.35);
+      const viewHalf = Math.max(maxDim * 0.62, USER_MODEL_PREVIEW_TARGET_EXTENT * 0.35, 0.02);
 
       if (camera.isOrthographicCamera) {
         camera.left = -viewHalf * aspect;
@@ -782,7 +1423,7 @@ const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode 
         camera.top = viewHalf;
         camera.bottom = -viewHalf;
         camera.zoom = 1;
-        const depth = Math.max(maxDim * 3.5, VOXEL_SIZE * 3.5);
+        const depth = Math.max(maxDim * 3.5, USER_MODEL_PREVIEW_TARGET_EXTENT * 2);
         camera.position.set(0, 0, depth);
         camera.near = 0.001;
         camera.far = Math.max(80, depth * 12);
@@ -790,7 +1431,7 @@ const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode 
         camera.lookAt(0, 0, 0);
       } else {
         const fov = THREE.MathUtils.degToRad(camera.fov || 50);
-        const distance = Math.max((maxDim / (2 * Math.tan(fov / 2))) * 2.4, VOXEL_SIZE * 2.5);
+        const distance = Math.max((maxDim / (2 * Math.tan(fov / 2))) * 2.4, USER_MODEL_PREVIEW_TARGET_EXTENT * 2);
         camera.position.set(0, 0, distance);
         camera.near = 0.01;
         camera.far = Math.max(10, distance * 12);
@@ -827,8 +1468,8 @@ const UserModelPreviewContent = ({ modelUrl, isCapturing = false, transformMode 
         enabled={!isCapturing}
         enableDamping
         dampingFactor={0.08}
-        minZoom={0.28}
-        maxZoom={10}
+        minZoom={0.06}
+        maxZoom={120}
         minPolarAngle={0.15}
         maxPolarAngle={Math.PI - 0.15}
         zoomSpeed={0.55}
@@ -849,10 +1490,24 @@ const UserModelPreview = ({ modelUrl, isCapturing = false, transformMode = 'tran
 const sanitizeGlbScene = (root) => {
   if (!root || typeof root.traverse !== 'function') return root;
   try {
+    /** Sichtbare Geometrie: Meshes plus Linien/Punkte (CAD-GLBs), Gruppen als Container — sonst oft leeres Sucherbild */
+    const isRenderableGlbNode = (o) =>
+      !!o &&
+      typeof o.raycast === 'function' &&
+      (o.isMesh === true ||
+        o.isSkinnedMesh === true ||
+        o.isInstancedMesh === true ||
+        o.isBatchedMesh === true ||
+        o.isLine === true ||
+        o.isLineSegments === true ||
+        o.isLineLoop === true ||
+        o.isPoints === true ||
+        o.isSprite === true ||
+        o.isGroup === true);
     root.traverse((child) => {
       if (!child) return;
       const childName = typeof child.name === 'string' ? child.name.toLowerCase() : '';
-      if (typeof child.raycast !== 'function' || (!child.isMesh && !child.isGroup)) child.visible = false;
+      if (!isRenderableGlbNode(child)) child.visible = false;
       if (childName.includes('socket')) {
         child.visible = true;
         child.scale.set(Math.max(child.scale?.x ?? 1, 1.2), Math.max(child.scale?.y ?? 1, 1.2), Math.max(child.scale?.z ?? 1, 1.2));
@@ -876,10 +1531,122 @@ const isFabetsUvPaintMesh = (child) => {
 };
 
 /**
- * Farbe (PAINT) + optional Katalog-Material nur auf FabetsUV-Meshes; andere Meshes wie applyModelColor.
+ * Gleiches Kachel-Material ohne UV-Unwrap: planare Projektion entlang zweier lokaler Achsen (Bounding-Box 0–1).
+ * Blender: Objektname z. B. FabetsPlanar_Deck oder userData fabets_planar_map / fabets_planar.
+ * Achse optional: userData fabets_planar_axes: 'xz' | 'xy' | 'yz' (Standard xz = horizontale Deckflaeche bei Y nach oben).
+ */
+const isFabetsPlanarPaintMesh = (child) => {
+  if (!child?.isMesh || child.userData?.isPropSocket) return false;
+  if (Array.isArray(child.material)) return false;
+  const n = String(child.name || '');
+  if (/^FabetsPlanar/i.test(n)) return true;
+  const ud = child.userData || {};
+  if (ud.fabets_planar_map === true || ud.fabetsPlanarMap === true || ud.fabets_planar === true) return true;
+  return false;
+};
+
+const fabetsPlanarAxesMode = (mesh) => {
+  const raw = mesh.userData?.fabets_planar_axes ?? mesh.userData?.fabetsPlanarAxes ?? 'xz';
+  const a = String(raw).toLowerCase();
+  if (a === 'xy') return 1;
+  if (a === 'yz') return 2;
+  return 0;
+};
+
+/**
+ * @param {THREE.MeshStandardMaterial} material
+ * @param {THREE.Mesh} mesh
+ * @param {THREE.Texture|null} sourceMap cloned internally for clamp; may be null (no-op)
+ * @param {number} [rotSteps] 0–3: Viertelumläufe gegen den Uhrzeigersinn um Texturenmitte (0,5)
+ */
+const attachFabetsPlanarMapProjection = (material, mesh, sourceMap, rotSteps = 0) => {
+  if (!material || !mesh?.geometry || !sourceMap?.isTexture) return;
+  const geom = mesh.geometry;
+  if (!geom.boundingBox) geom.computeBoundingBox();
+  const bb = geom.boundingBox;
+  if (!bb) return;
+  const minV = new THREE.Vector3(bb.min.x, bb.min.y, bb.min.z);
+  const sizeV = new THREE.Vector3(
+    Math.max(bb.max.x - bb.min.x, 1e-6),
+    Math.max(bb.max.y - bb.min.y, 1e-6),
+    Math.max(bb.max.z - bb.min.z, 1e-6),
+  );
+  const mode = fabetsPlanarAxesMode(mesh);
+  const rotNorm = ((((Number(rotSteps) || 0) % 4) + 4) % 4);
+  /** Eine Textur auf die ganze Bounding-Box; Kanten ohne Kachel-Wiederholung */
+  const mapClone = sourceMap.clone();
+  mapClone.wrapS = THREE.ClampToEdgeWrapping;
+  mapClone.wrapT = THREE.ClampToEdgeWrapping;
+  mapClone.needsUpdate = true;
+  material.map = mapClone;
+  if (typeof sourceMap?.isVideoTexture === 'boolean' && sourceMap.isVideoTexture) {
+    material.toneMapped = false;
+    material.defines = { ...(material.defines || {}), DECODE_VIDEO_TEXTURE: '' };
+  }
+  const cacheKey =
+    `${mode}_${rotNorm}_${minV.x.toFixed(6)}_${minV.y.toFixed(6)}_${minV.z.toFixed(6)}_` +
+    `${sizeV.x.toFixed(6)}_${sizeV.y.toFixed(6)}_${sizeV.z.toFixed(6)}`;
+  material.customProgramCacheKey = () => `fabetsPlanar:${cacheKey}`;
+  material.userData.fabetsPlanarProjection = true;
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uFabetsPlanarMin = { value: minV.clone() };
+    shader.uniforms.uFabetsPlanarSize = { value: sizeV.clone() };
+    shader.uniforms.uFabetsPlanarMode = { value: mode };
+    shader.uniforms.uFabetsPlanarRotSteps = { value: rotNorm };
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <project_vertex>',
+      'vFabetsPlanarLocal = transformed;\n#include <project_vertex>',
+    );
+    shader.vertexShader = 'varying vec3 vFabetsPlanarLocal;\n' + shader.vertexShader;
+    shader.fragmentShader =
+      `
+varying vec3 vFabetsPlanarLocal;
+uniform vec3 uFabetsPlanarMin;
+uniform vec3 uFabetsPlanarSize;
+uniform int uFabetsPlanarMode;
+uniform int uFabetsPlanarRotSteps;
+`.trim() +
+      '\n' +
+      shader.fragmentShader;
+    /** three@0.164: map_fragment nutzt vMapUv — komplett durch planare UV ersetzen */
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <map_fragment>',
+      `
+#ifdef USE_MAP
+	vec2 fabetsPlanarUv;
+	vec3 fabetsLp = vFabetsPlanarLocal - uFabetsPlanarMin;
+	if ( uFabetsPlanarMode == 0 ) {
+		fabetsPlanarUv = vec2( fabetsLp.x / uFabetsPlanarSize.x, fabetsLp.z / uFabetsPlanarSize.z );
+	} else if ( uFabetsPlanarMode == 1 ) {
+		fabetsPlanarUv = vec2( fabetsLp.x / uFabetsPlanarSize.x, fabetsLp.y / uFabetsPlanarSize.y );
+	} else {
+		fabetsPlanarUv = vec2( fabetsLp.y / uFabetsPlanarSize.y, fabetsLp.z / uFabetsPlanarSize.z );
+	}
+	{
+		float fabetsA = float( uFabetsPlanarRotSteps ) * 1.57079632679;
+		vec2 fabetsCtr = vec2( 0.5 );
+		vec2 fabetsP = fabetsPlanarUv - fabetsCtr;
+		float fabetsC = cos( fabetsA );
+		float fabetsS = sin( fabetsA );
+		fabetsPlanarUv = vec2( fabetsC * fabetsP.x - fabetsS * fabetsP.y, fabetsS * fabetsP.x + fabetsC * fabetsP.y ) + fabetsCtr;
+	}
+	vec4 sampledDiffuseColor = texture2D( map, fabetsPlanarUv );
+	#ifdef DECODE_VIDEO_TEXTURE
+		sampledDiffuseColor = vec4( mix( pow( sampledDiffuseColor.rgb * 0.9478672986 + vec3( 0.0521327014 ), vec3( 2.4 ) ), sampledDiffuseColor.rgb * 0.0773993808, vec3( lessThanEqual( sampledDiffuseColor.rgb, vec3( 0.04045 ) ) ) ), sampledDiffuseColor.w );
+	#endif
+	diffuseColor *= sampledDiffuseColor;
+#endif
+`.trim(),
+    );
+  };
+  material.needsUpdate = true;
+};
+
+/**
+ * Farbe (PAINT) + optional Katalog-Material auf FabetsUV- (klassische UV) oder FabetsPlanar-Meshes; andere Meshes wie applyModelColor.
  * @param {THREE.Texture|null} loadedMap — nur bei surfaceMatDef.texture
  */
-const applySceneModelDerivedMaterials = (object, { color, surfaceMatDef, loadedMap }) => {
+const applySceneModelDerivedMaterials = (object, { color, surfaceMatDef, loadedMap, planarRotationSteps = 0 }) => {
   if (!object) return;
   object.traverse((child) => {
     if (!child?.isMesh || !child.material) return;
@@ -888,11 +1655,64 @@ const applySceneModelDerivedMaterials = (object, { color, surfaceMatDef, loadedM
       child.userData.__baseMaterial = Array.isArray(child.material) ? child.material.map((m) => m.clone()) : child.material.clone();
     }
     const baseMaterials = Array.isArray(child.userData.__baseMaterial) ? child.userData.__baseMaterial : [child.userData.__baseMaterial];
+    const planar = isFabetsPlanarPaintMesh(child);
     const uv = isFabetsUvPaintMesh(child);
-    const useCatalog =
+    const usePlanarVideo =
+      planar && surfaceMatDef && surfaceMatDef.type === 'video' && !Array.isArray(child.material);
+    const usePlanarCatalog =
+      planar && surfaceMatDef && surfaceMatDef.type !== 'video' && !Array.isArray(child.material);
+    const useUvCatalog =
       uv && surfaceMatDef && surfaceMatDef.type !== 'video' && !Array.isArray(child.material);
 
-    if (useCatalog) {
+    if (usePlanarVideo) {
+      const hasMap = !!(loadedMap && loadedMap.isTexture);
+      const baseTint = hasMap ? '#ffffff' : '#888888';
+      const mat = new THREE.MeshStandardMaterial({
+        color: baseTint,
+        map: null,
+        roughness: surfaceMatDef.roughness ?? 0.8,
+        metalness: surfaceMatDef.metalness ?? 0,
+        emissive: surfaceMatDef.emissive || '#000000',
+        emissiveIntensity: surfaceMatDef.emissiveIntensity || 0,
+        transparent: !!surfaceMatDef.transparent,
+        opacity: surfaceMatDef.transparent ? surfaceMatDef.opacity ?? 1 : 1,
+      });
+      mat.toneMapped = false;
+      if (hasMap && loadedMap) {
+        if (!loadedMap.isVideoTexture) loadedMap.colorSpace = THREE.SRGBColorSpace;
+        attachFabetsPlanarMapProjection(mat, child, loadedMap, planarRotationSteps);
+      }
+      child.material = mat;
+      child.castShadow = true;
+      child.receiveShadow = true;
+      return;
+    }
+
+    if (usePlanarCatalog) {
+      const hasMap = !!(surfaceMatDef.texture && loadedMap);
+      const baseTint = surfaceMatDef.color || (hasMap ? '#ffffff' : '#888888');
+      const isChrome = !hasMap && baseTint === CHROME_COLOR;
+      const mat = new THREE.MeshStandardMaterial({
+        color: baseTint,
+        map: null,
+        roughness: surfaceMatDef.roughness ?? 0.8,
+        metalness: hasMap ? surfaceMatDef.metalness ?? 0 : isChrome ? 1 : surfaceMatDef.metalness ?? 0,
+        emissive: surfaceMatDef.emissive || '#000000',
+        emissiveIntensity: surfaceMatDef.emissiveIntensity || 0,
+        transparent: !!surfaceMatDef.transparent,
+        opacity: surfaceMatDef.transparent ? surfaceMatDef.opacity ?? 1 : 1,
+      });
+      if (hasMap && loadedMap) {
+        loadedMap.colorSpace = THREE.SRGBColorSpace;
+        attachFabetsPlanarMapProjection(mat, child, loadedMap, planarRotationSteps);
+      }
+      child.material = mat;
+      child.castShadow = true;
+      child.receiveShadow = true;
+      return;
+    }
+
+    if (useUvCatalog) {
       const hasMap = !!(surfaceMatDef.texture && loadedMap);
       const baseTint = surfaceMatDef.color || (hasMap ? '#ffffff' : '#888888');
       const isChrome = !hasMap && baseTint === CHROME_COLOR;
@@ -996,6 +1816,73 @@ const applyModelColor = (object, color) => {
   });
 };
 
+/** Bitmap-/PNG-Kachel auf GLB; Video-Kacheln nutzen eigenen Drei-Hook siehe unterhalb. */
+const SceneModelSurfaceBitmapLoader = ({ clonedScene, model, surfaceMatDef }) => {
+  useEffect(() => {
+    if (!clonedScene) return undefined;
+    let cancelled = false;
+    let disposableTex = null;
+
+    const applyNow = (map) => {
+      if (cancelled) {
+        map?.dispose();
+        return;
+      }
+      applySceneModelDerivedMaterials(clonedScene, {
+        color: model.color,
+        surfaceMatDef,
+        loadedMap: map ?? null,
+        planarRotationSteps: model.librarySurfacePlanarRotationSteps ?? 0,
+      });
+    };
+
+    if (!surfaceMatDef || surfaceMatDef.type === 'video' || !surfaceMatDef.texture) {
+      applyNow(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const loader = new THREE.TextureLoader();
+    const texUrlResolved = resolveTextureSrc(surfaceMatDef.texture);
+    const co = textureLoaderCrossOriginForUrl(texUrlResolved);
+    if (co) loader.setCrossOrigin(co);
+    loader.load(
+      texUrlResolved,
+      (tex) => {
+        disposableTex = tex;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        applyNow(tex);
+      },
+      undefined,
+      () => applyNow(null),
+    );
+
+    return () => {
+      cancelled = true;
+      if (disposableTex) disposableTex.dispose();
+    };
+  }, [clonedScene, model.color, model.librarySurfaceMaterial, model.librarySurfacePlanarRotationSteps, surfaceMatDef]);
+  return null;
+};
+
+const SceneModelSurfaceVideoLoader = ({ clonedScene, model, surfaceMatDef }) => {
+  const vidUrl = resolveFabetsVideoSrc(surfaceMatDef?.src);
+  const videoTex = useVideoTexture(vidUrl, {
+    crossOrigin: isFabetsAssetSamePageOrigin(vidUrl) ? '' : 'anonymous',
+  });
+  useEffect(() => {
+    if (!clonedScene) return;
+    applySceneModelDerivedMaterials(clonedScene, {
+      color: model.color,
+      surfaceMatDef,
+      loadedMap: videoTex ?? null,
+      planarRotationSteps: model.librarySurfacePlanarRotationSteps ?? 0,
+    });
+  }, [clonedScene, model.color, model.librarySurfaceMaterial, model.librarySurfacePlanarRotationSteps, surfaceMatDef, videoTex]);
+  return null;
+};
+
 const SceneModelInstance = ({
   model,
   onPointerDown,
@@ -1018,86 +1905,54 @@ const SceneModelInstance = ({
   // automatisch auf ein Meshzentrum rezentriert werden.
   const clonedScene = useMemo(() => sanitizeGlbScene(scene.clone(true)), [scene]);
 
-  useEffect(() => {
-    if (!clonedScene) return undefined;
-    let cancelled = false;
-    let disposableTex = null;
-
-    const applyNow = (map) => {
-      if (cancelled) {
-        map?.dispose();
-        return;
-      }
-      applySceneModelDerivedMaterials(clonedScene, {
-        color: model.color,
-        surfaceMatDef: surfaceMatDef && surfaceMatDef.type !== 'video' ? surfaceMatDef : null,
-        loadedMap: map ?? null,
-      });
-    };
-
-    if (!surfaceMatDef || surfaceMatDef.type === 'video' || !surfaceMatDef.texture) {
-      applyNow(null);
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    const loader = new THREE.TextureLoader();
-    loader.load(
-      resolveTextureSrc(surfaceMatDef.texture),
-      (tex) => {
-        disposableTex = tex;
-        tex.colorSpace = THREE.SRGBColorSpace;
-        applyNow(tex);
-      },
-      undefined,
-      () => applyNow(null),
-    );
-
-    return () => {
-      cancelled = true;
-      if (disposableTex) disposableTex.dispose();
-    };
-  }, [clonedScene, model.color, model.librarySurfaceMaterial, surfaceMatDef]);
+  const hasSurfaceCatalogVideoSrc =
+    surfaceMatDef?.type === 'video' && String(surfaceMatDef?.src || '').trim().length > 0;
 
   const hold = useTouchHoldDelete(getClientPoint, (e) => onContextMenu?.(e), { disabled: !!touchHoldDisabled || !onContextMenu });
 
   return (
-    <primitive
-      object={clonedScene}
-      userData={{ modelId: model.id }}
-      position={model.position || [0, 0, 0]}
-      quaternion={model.quaternion || [0, 0, 0, 1]}
-      scale={model.scale || 1}
-      onContextMenu={onContextMenu}
-      onClick={(event) => {
-        event.stopPropagation();
-        if (event.object.userData.isPropSocket && onBuildVoxel) { onBuildVoxel(event); return; }
-        if (!event?.object?.isMesh) return;
-        if (canApplySurfaceMaterial && onApplySurfaceMaterial && isFabetsUvPaintMesh(event.object)) {
-          onApplySurfaceMaterial();
-          return;
-        }
-        if (activeColor) { if (onPaint) onPaint(event); return; }
-        if (onSelect) onSelect(event);
-      }}
-      onPointerDown={(event) => {
-        hold.onPointerDown(event);
-        event.stopPropagation();
-        if (!event?.object?.isMesh) return;
-        if (onPointerDown) onPointerDown(event);
-      }}
-      onPointerMove={(event) => {
-        hold.onPointerMove(event);
-        event.stopPropagation();
-        if (onPointerMove) onPointerMove(event);
-      }}
-      onPointerUp={(event) => {
-        hold.onPointerUp(event);
-        if (onPointerUp) onPointerUp(event);
-      }}
-      onPointerCancel={hold.onPointerCancel}
-    />
+    <>
+      {hasSurfaceCatalogVideoSrc ? (
+        <SceneModelSurfaceVideoLoader clonedScene={clonedScene} model={model} surfaceMatDef={surfaceMatDef} />
+      ) : (
+        <SceneModelSurfaceBitmapLoader clonedScene={clonedScene} model={model} surfaceMatDef={surfaceMatDef} />
+      )}
+      <primitive
+        object={clonedScene}
+        userData={{ modelId: model.id }}
+        position={model.position || [0, 0, 0]}
+        quaternion={model.quaternion || [0, 0, 0, 1]}
+        scale={model.scale || 1}
+        onContextMenu={onContextMenu}
+        onClick={(event) => {
+          event.stopPropagation();
+          if (event.object.userData.isPropSocket && onBuildVoxel) { onBuildVoxel(event); return; }
+          if (!event?.object?.isMesh) return;
+          if (canApplySurfaceMaterial && onApplySurfaceMaterial && (isFabetsUvPaintMesh(event.object) || isFabetsPlanarPaintMesh(event.object))) {
+            onApplySurfaceMaterial();
+            return;
+          }
+          if (activeColor) { if (onPaint) onPaint(event); return; }
+          if (onSelect) onSelect(event);
+        }}
+        onPointerDown={(event) => {
+          hold.onPointerDown(event);
+          event.stopPropagation();
+          if (!event?.object?.isMesh) return;
+          if (onPointerDown) onPointerDown(event);
+        }}
+        onPointerMove={(event) => {
+          hold.onPointerMove(event);
+          event.stopPropagation();
+          if (onPointerMove) onPointerMove(event);
+        }}
+        onPointerUp={(event) => {
+          hold.onPointerUp(event);
+          if (onPointerUp) onPointerUp(event);
+        }}
+        onPointerCancel={hold.onPointerCancel}
+      />
+    </>
   );
 };
 
@@ -1306,22 +2161,80 @@ function CushionGeometry() {
   return <extrudeGeometry args={[shape, extrudeSettings]} onUpdate={(self) => self.center()} />;
 }
 
-const CenteredVideoMaterial = ({ url }) => {
-  const texture = useVideoTexture(process.env.PUBLIC_URL + url);
+const CenteredVideoMaterial = ({ url, rotationSteps = 0 }) => {
+  const vidAbs = resolveFabetsVideoSrc(url);
+  const texture = useVideoTexture(vidAbs, {
+    crossOrigin: isFabetsAssetSamePageOrigin(vidAbs) ? '' : 'anonymous',
+  });
+  const rotNorm = ((((Number(rotationSteps) || 0) % 4) + 4) % 4);
   useEffect(() => {
-    if (!texture || !texture.image) return;
+    if (!texture || !texture.image) return undefined;
     const video = texture.image;
-    const handleResize = () => {
-      if (!video.videoWidth || !video.videoHeight) return;
+    const applyUv = () => {
+      texture.center.set(0.5, 0.5);
+      texture.rotation = rotNorm * (Math.PI / 2);
+      if (!video.videoWidth || !video.videoHeight) {
+        texture.needsUpdate = true;
+        return;
+      }
       const videoAspect = video.videoWidth / video.videoHeight;
-      if (videoAspect > 1) { texture.repeat.set(1 / videoAspect, 1); texture.offset.set((1 - (1 / videoAspect)) / 2, 0); } 
-      else { texture.repeat.set(1, videoAspect); texture.offset.set(0, (1 - videoAspect) / 2); }
-      texture.wrapS = THREE.RepeatWrapping; texture.wrapT = THREE.RepeatWrapping; texture.needsUpdate = true;
+      if (videoAspect > 1) {
+        texture.repeat.set(1 / videoAspect, 1);
+        texture.offset.set((1 - (1 / videoAspect)) / 2, 0);
+      } else {
+        texture.repeat.set(1, videoAspect);
+        texture.offset.set(0, (1 - videoAspect) / 2);
+      }
+      texture.wrapS = THREE.RepeatWrapping;
+      texture.wrapT = THREE.RepeatWrapping;
+      texture.needsUpdate = true;
     };
-    if (video.readyState >= 1) handleResize();
-    else { video.addEventListener('loadedmetadata', handleResize); return () => video.removeEventListener('loadedmetadata', handleResize); }
-  }, [texture]);
+    if (video.readyState >= 1) applyUv();
+    else video.addEventListener('loadedmetadata', applyUv);
+    return () => video.removeEventListener('loadedmetadata', applyUv);
+  }, [texture, rotNorm]);
   return <meshBasicMaterial map={texture} toneMapped={false} />;
+};
+
+/** Eigenes geklones map — damit Rotation pro Voxelfläche möglich (useTexture gibt geteilte Maps). */
+const VoxelFaceStandardMaterialCloneMap = ({
+  color,
+  baseMap,
+  emissive,
+  emissiveIntensity,
+  roughness,
+  metalness,
+  transparent,
+  opacity,
+  rotationSteps = 0,
+}) => {
+  const rotNorm = ((((Number(rotationSteps) || 0) % 4) + 4) % 4);
+  const clonedMap = useMemo(() => {
+    if (!baseMap) return null;
+    const c = baseMap.clone();
+    c.needsUpdate = true;
+    c.center.set(0.5, 0.5);
+    c.rotation = rotNorm * (Math.PI / 2);
+    return c;
+  }, [baseMap, rotNorm]);
+  useEffect(
+    () => () => {
+      clonedMap?.dispose();
+    },
+    [clonedMap],
+  );
+  return (
+    <meshStandardMaterial
+      color={color}
+      map={clonedMap}
+      emissive={emissive}
+      emissiveIntensity={emissiveIntensity}
+      roughness={roughness}
+      metalness={metalness}
+      transparent={transparent}
+      opacity={opacity}
+    />
+  );
 };
 
 /** Rückgabe: dimensionslose Raster-Lastpfad-Kennzahl + Farbstufe (heuristisches Modell, kein FEM-Nachweis). */
@@ -1549,8 +2462,8 @@ const getVoxelStressColor = (voxel, allVoxels, models, supportType = FEM_SUPPORT
 const FABETS_VOXEL = ({ position, quaternion, id, scale = 1, color, paintedFaces, onVoxelClick, onVoxelRightClick, onVoxelPointerMove, onVoxelPointerDown, onVoxelPointerUp, onPointerMove, onPointerDown, onPointerUp, userData, formDefs, materialDefs, voxelList, selectedVoxels, isBuildSocketMode, isStaticsActive = false, stressColor = '#22c55e', showDyneemaCables = true, getClientPoint, touchHoldDeleteDisabled = false }) => {
   const voxelRef = useRef(null);
   const currentVoxelSize = 0.075 * scale;
-  const { nodes, materials } = useGLTF(process.env.PUBLIC_URL + '/onevoxel.glb');
-  const { nodes: innerCoreNodes, materials: innerCoreMaterials } = useGLTF(process.env.PUBLIC_URL + '/innervoxel.glb');
+  const { nodes, materials } = useGLTF(publicAsset('onevoxel.glb'));
+  const { nodes: innerCoreNodes, materials: innerCoreMaterials } = useGLTF(publicAsset('innervoxel.glb'));
   const voxelMeshes = useMemo(() => extractMainAndSocketMeshes(nodes), [nodes]);
   const voxelCoreMeshes = useMemo(() => extractMainAndSocketMeshes(innerCoreNodes), [innerCoreNodes]);
   const voxelMainMaterial = useMemo(
@@ -1800,6 +2713,7 @@ const FABETS_VOXEL = ({ position, quaternion, id, scale = 1, color, paintedFaces
         const neighbor = voxelMap[neighborPos.join(',')];
         if (neighbor && (neighbor.scale || 1) === scale) return null;
         if (typeof faceData === 'string') faceData = { shape: TOOLS.SHAPE_PANEL, material: faceData };
+        const textureRotSteps = ((((Number(faceData.textureRotSteps) || 0) % 4) + 4) % 4);
         const shapeDef = formDefs[faceData.shape]; const matDef = materialDefs[faceData.material];
         if (!matDef || !shapeDef) return null;
         const activeTexture = matDef.texture ? textures[matDef.texture] : null;
@@ -1809,8 +2723,18 @@ const FABETS_VOXEL = ({ position, quaternion, id, scale = 1, color, paintedFaces
             return (
                 <mesh key={p.face} position={p.pos} rotation={p.rot} scale={CAD_SCALE} raycast={() => null}>
                     <CushionGeometry />
-                    {matDef.type === 'video' && matDef.src ? ( <CenteredVideoMaterial url={matDef.src} /> ) : (
-                      <meshStandardMaterial color={useColor} map={activeTexture} emissive={matDef.emissive || '#000000'} emissiveIntensity={matDef.emissiveIntensity || 0} roughness={matDef.roughness} metalness={matDef.metalness || 0} transparent={matDef.transparent || false} opacity={matDef.transparent ? matDef.opacity : 1.0} />
+                    {matDef.type === 'video' && matDef.src ? ( <CenteredVideoMaterial url={matDef.src} rotationSteps={textureRotSteps} /> ) : (
+                      <VoxelFaceStandardMaterialCloneMap
+                        color={useColor}
+                        baseMap={activeTexture}
+                        emissive={matDef.emissive || '#000000'}
+                        emissiveIntensity={matDef.emissiveIntensity || 0}
+                        roughness={matDef.roughness}
+                        metalness={matDef.metalness || 0}
+                        transparent={matDef.transparent || false}
+                        opacity={matDef.transparent ? matDef.opacity : 1.0}
+                        rotationSteps={textureRotSteps}
+                      />
                     )}
                 </mesh>
             );
@@ -1818,8 +2742,18 @@ const FABETS_VOXEL = ({ position, quaternion, id, scale = 1, color, paintedFaces
         return (
           <mesh key={p.face} position={p.pos} rotation={p.rot} raycast={() => null}>
             <boxGeometry args={[PANEL_SIZE, PANEL_SIZE, PANEL_THICKNESS]} />
-            {matDef.type === 'video' && matDef.src ? ( <CenteredVideoMaterial url={matDef.src} /> ) : (
-              <meshStandardMaterial color={useColor} map={activeTexture} emissive={matDef.emissive || '#000000'} emissiveIntensity={matDef.emissiveIntensity || 0} roughness={matDef.roughness} metalness={matDef.metalness || 0} transparent={matDef.transparent || false} opacity={matDef.transparent ? matDef.opacity : 1.0} />
+            {matDef.type === 'video' && matDef.src ? ( <CenteredVideoMaterial url={matDef.src} rotationSteps={textureRotSteps} /> ) : (
+              <VoxelFaceStandardMaterialCloneMap
+                color={useColor}
+                baseMap={activeTexture}
+                emissive={matDef.emissive || '#000000'}
+                emissiveIntensity={matDef.emissiveIntensity || 0}
+                roughness={matDef.roughness}
+                metalness={matDef.metalness || 0}
+                transparent={matDef.transparent || false}
+                opacity={matDef.transparent ? matDef.opacity : 1.0}
+                rotationSteps={textureRotSteps}
+              />
             )}
           </mesh>
         );
@@ -1834,8 +2768,17 @@ export default function Studio() {
   const [activeTool, setActiveTool] = useState(TOOLS.BUILD);
   const [catalog, setCatalog] = useState(DEFAULT_CATALOG);
   const [textureCatalog, setTextureCatalog] = useState(DEFAULT_TEXTURE_CATALOG);
+  /** Katalog-/Textur-Anzeigenamen aus dem Admin-Menü-Editor → IndexedDB, überleben neue Sitzungen. */
+  const [menuEditorDisplayNames, setMenuEditorDisplayNames] = useState(() => emptyMenuEditorNameMaps());
+  const menuEditorDisplayNamesRef = useRef(menuEditorDisplayNames);
+  menuEditorDisplayNamesRef.current = menuEditorDisplayNames;
+  /** Thumbnail-URL liefert kein Bild (z. B. Datei gelöscht, veraltetes manifest.json) — Kachel ausblenden. */
+  const [textureThumbLoadFailed, setTextureThumbLoadFailed] = useState({});
+  const [sceneRenderImageFailed, setSceneRenderImageFailed] = useState({});
+  const [subgroupModThumbFailed, setSubgroupModThumbFailed] = useState({});
   const [selectedShape, setSelectedShape] = useState(DEFAULT_CATALOG.panelForms[0].id);
   const [selectedMaterial, setSelectedMaterial] = useState(DEFAULT_TEXTURE_CATALOG.categories?.[0]?.items?.[0]?.id || DEFAULT_CATALOG.materials[0].id);
+  const [textureGalleryOpen, setTextureGalleryOpen] = useState(false);
   const [dataView, setDataView] = useState('panelForms');
   const [isJsonEditMode, setIsJsonEditMode] = useState(false);
   const [isEditorMode, setIsEditorMode] = useState(false);
@@ -1890,27 +2833,67 @@ export default function Studio() {
   const [hingePairSourceId, setHingePairSourceId] = useState(null);
 
   const wpApiBaseUrl = useMemo(() => {
-    const raw = String(process.env.REACT_APP_WP_API_BASE || '').trim();
-    if (raw) return raw.replace(/\/+$/, '');
+    if (typeof window !== 'undefined' && typeof window.__FABETS_WP_REST_BASE__ === 'string') {
+      const injected = normalizeFabetsWpRestBase(window.__FABETS_WP_REST_BASE__);
+      if (injected) return injected;
+    }
+    const metaBase = normalizeFabetsWpRestBase(readFabetsWpRestBaseFromMeta());
+    if (metaBase) return metaBase;
+
+    const discoveryBase = normalizeFabetsWpRestBase(readFabetsWpDiscoveryRestBaseFromDom());
+    if (discoveryBase) return discoveryBase;
+
+    const apiBaseRaw = String(process.env.REACT_APP_WP_API_BASE || '').trim();
+    const prod = typeof process.env.NODE_ENV === 'string' && process.env.NODE_ENV === 'production';
+    const skipStubProxyBake = prod && isWpJsonProxyDevStubOnly(apiBaseRaw);
+    if (apiBaseRaw && !skipStubProxyBake) {
+      const normalizedEnvBase = normalizeFabetsWpRestBase(apiBaseRaw);
+      if (normalizedEnvBase) return normalizedEnvBase;
+    }
+
     const fromWpUrl = String(process.env.REACT_APP_WP_URL || '').trim();
-    if (!fromWpUrl) return '';
-    const marker = '/wp-json/';
-    const idx = fromWpUrl.indexOf(marker);
-    if (idx >= 0) return fromWpUrl.slice(0, idx + marker.length).replace(/\/+$/, '');
-    return fromWpUrl.replace(/\/+$/, '');
+    const fromEnv = normalizeFabetsWpRestBase(fromWpUrl);
+    if (fromEnv) return fromEnv;
+
+    if (typeof window !== 'undefined') {
+      try {
+        return normalizeFabetsWpRestBase(`${window.location.origin}/wp-json`);
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    return '';
   }, []);
-  const WP_API_KEY = process.env.REACT_APP_USDZ_MAIL_API_KEY || '';
+  const envWpApiKey = String(process.env.REACT_APP_USDZ_MAIL_API_KEY || '').trim();
+  const [fabetsSessionKeyVersion, setFabetsSessionKeyVersion] = useState(0);
+  const fabetsEffectiveApiKey = (() => {
+    void fabetsSessionKeyVersion;
+    return readFabetsSessionOrEnvApiKey(envWpApiKey);
+  })();
   const wpProjectsEndpoint = wpApiBaseUrl ? `${wpApiBaseUrl}/fabets/v1/projects` : '';
+  const studioConfigEndpoint = wpApiBaseUrl ? `${wpApiBaseUrl}/fabets/v1/studio-config` : '';
   const isAdminUploadsEnabled = String(process.env.REACT_APP_ENABLE_ADMIN_UPLOADS || '').toLowerCase() === 'true';
   const enableFabetsAdminSweeper = String(process.env.REACT_APP_ENABLE_FABETS_ADMIN_SWEEPER || '').toLowerCase() === 'true';
 
   const [isSavingToWP, setIsSavingToWP] = useState(false);
   const [wpSaveMessage, setWpSaveMessage] = useState('');
+  const [studioPublicConfigUpdatedAt, setStudioPublicConfigUpdatedAt] = useState(0);
+  const [fabetsSessionApiKeyDraft, setFabetsSessionApiKeyDraft] = useState('');
   const [wpProjectTitle, setWpProjectTitle] = useState('Mein 3D-Entwurf');
   const [projectDescription, setProjectDescription] = useState('');
   /** 'scene' = Demo-/Szenenbibliothek (HDRI etc.), 'assembly' = Baugruppen-Library */
   const [projectSaveTarget, setProjectSaveTarget] = useState('scene');
   const [demoProjects, setDemoProjects] = useState([]);
+  /** Lokale Galerie: Screenshots der Haupt-Szene (ohne Navigationswürfel beim Erfassen), nur in diesem Browser. */
+  const [sceneRenderGallery, setSceneRenderGallery] = useState(() => parseSceneRenderGalleryFromStorage());
+  const [sceneRenderGalleryIdbReady, setSceneRenderGalleryIdbReady] = useState(false);
+  const [suppressNavCubeForSceneCapture, setSuppressNavCubeForSceneCapture] = useState(false);
+  /** Rendering-Galerie: Optionen zum nächsten Erfassen (Boden/Raster aus, PNG+Alpha). */
+  const [sceneRenderCaptureHideFloor, setSceneRenderCaptureHideFloor] = useState(false);
+  const [sceneRenderCaptureHideGrid, setSceneRenderCaptureHideGrid] = useState(false);
+  const [sceneRenderCaptureTransparentBg, setSceneRenderCaptureTransparentBg] = useState(false);
+  /** Kurz aktiv während Screenshots — steuert Environment/Boden/Raster für einen Frame-Zyklus. */
+  const [renderGalleryCapturePass, setRenderGalleryCapturePass] = useState(null);
   const [propMetaForm, setPropMetaForm] = useState({ description: '', source: '', price: '', currency: 'CHF', link: '' });
   const [isCaptureMode, setIsCaptureMode] = useState(false);
   const [userFile, setUserFile] = useState(null);
@@ -1924,8 +2907,15 @@ export default function Studio() {
   const [customPartsIdbReady, setCustomPartsIdbReady] = useState(false);
   const [subgroupCategories, setSubgroupCategories] = useState([]);
   const [subgroupModules, setSubgroupModules] = useState([]);
+  const subgroupCategoriesRef = useRef(subgroupCategories);
+  const subgroupModulesRef = useRef(subgroupModules);
+  subgroupCategoriesRef.current = subgroupCategories;
+  subgroupModulesRef.current = subgroupModules;
   const [newSubgroupCategoryName, setNewSubgroupCategoryName] = useState('');
   const [newSubgroupModuleName, setNewSubgroupModuleName] = useState('');
+  /** Lineares Duplikat: Weltachse + Anzahl zusätzlicher Kopien (wie „Rahmen am Stück weiterziehen“) */
+  const [linearDupAxis, setLinearDupAxis] = useState('+x');
+  const [linearDupCount, setLinearDupCount] = useState(3);
   const [selectedSubgroupCategoryId, setSelectedSubgroupCategoryId] = useState('cat-default');
   const [isShowingPlaceboFeedback, setIsShowingPlaceboFeedback] = useState(false);
   const [libraryRefreshTrigger, setLibraryRefreshTrigger] = useState(0);
@@ -1939,6 +2929,107 @@ export default function Studio() {
       return true;
     }
   });
+
+  /** Sync + optional (?fabetsDiag=1): Live vs. lokaler /wp-json-proxy-Build klären, Netz ohne stillen Fehler. */
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+
+    const bakedRaw = String(process.env.REACT_APP_WP_API_BASE || '').trim();
+    const prodBuild = typeof process.env.NODE_ENV === 'string' && process.env.NODE_ENV === 'production';
+    const skippedProxyBake = prodBuild && isWpJsonProxyDevStubOnly(bakedRaw);
+
+    const sync = {
+      nodeEnv: process.env.NODE_ENV || '',
+      bakedReactAppWpApiBase: bakedRaw || '(nicht gesetzt)',
+      ignoredWpJsonProxyInProductionBuild: skippedProxyBake,
+      wpApiBaseUrl: wpApiBaseUrl || '',
+      wpProjectsEndpoint: wpProjectsEndpoint || '',
+      studioConfigEndpoint: studioConfigEndpoint || '',
+      metaFabetsWpRest: readFabetsWpRestBaseFromMeta(),
+      discoveryWpOrgLink: readFabetsWpDiscoveryRestBaseFromDom(),
+      runtimePublicRoot: getRuntimePublicRoot(),
+      sampleResolvedAsset: publicAsset('video/manifest.json'),
+    };
+
+    window.__FABETS_DIAGNOSTIC__ = sync;
+
+    if (skippedProxyBake) {
+      fabetsWpWarnOnce(
+        'wp-proxy-bake-skipped',
+        'Build enthält REACT_APP_WP_API_BASE=/wp-json-proxy (nur für npm start + setupProxy). Im Production-Host wird diese Zeile ignoriert — echte WP-Basis über Meta/Download/Discovery/URL siehe Feld wpApiBaseUrl.',
+      );
+    }
+
+    console.info('[Fabets Diagnose]', 'window.__FABETS_DIAGNOSTIC__ (Basis). Netzwerk-Test: gleiche Seite mit ?fabetsDiag=1 aufrufen.');
+
+    let wantNet = false;
+    try {
+      wantNet = new URLSearchParams(window.location.search).get('fabetsDiag') === '1';
+    } catch (_) {
+      /* ignore */
+    }
+
+    if (!wantNet) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    const runNet = async () => {
+      const out = {
+        ...sync,
+        fetchedAt: new Date().toISOString(),
+        adminPing: null,
+        studioConfigProbe: studioConfigEndpoint ? null : '(keine studio-url)',
+      };
+      if (wpApiBaseUrl) {
+        try {
+          const pr = await fetch(`${wpApiBaseUrl}/fabets/v1/admin/ping?_=${Date.now()}`, { cache: 'no-store' });
+          const bod = await pr.json().catch(() => null);
+          out.adminPing = { http: pr.status, ok: !!(bod && bod.ok), unauthorized: pr.status === 401, raw: bod };
+        } catch (e) {
+          out.adminPing = { error: String(e?.message || e) };
+        }
+      }
+
+      if (studioConfigEndpoint) {
+        try {
+          const sr = await fetch(`${studioConfigEndpoint}?_=${Date.now()}`, { cache: 'no-store' });
+          const txt = await sr.text();
+          let jsonProbe = null;
+          try {
+            jsonProbe = JSON.parse(txt);
+          } catch (_) {
+            jsonProbe = null;
+          }
+          out.studioConfigProbe = {
+            http: sr.status,
+            hasOkTrue: !!(jsonProbe && jsonProbe.ok === true),
+            keys: jsonProbe && typeof jsonProbe === 'object' ? Object.keys(jsonProbe).join(',') : '(kein JSON)',
+            snippet: String(txt || '').slice(0, 200),
+          };
+        } catch (e) {
+          out.studioConfigProbe = { error: String(e?.message || e) };
+        }
+      }
+
+      if (cancelled) return;
+      window.__FABETS_DIAGNOSTIC__ = out;
+      console.info('[Fabets Diagnose] Mit ?fabetsDiag=1 (Netzwerk):', out);
+
+      const pingLine = JSON.stringify(out.adminPing);
+      const scHttp = studioConfigEndpoint && typeof out.studioConfigProbe === 'object'
+        ? String(out.studioConfigProbe?.http ?? '?')
+        : String(out.studioConfigProbe ?? '(skip)');
+      setWpSaveMessage(
+        `Fabets Diagnose (?fabetsDiag=1): admin/ping ${pingLine.slice(0, 180)} … · studio-config ${scHttp} · window.__FABETS_DIAGNOSTIC__`,
+      );
+    };
+
+    void runNet();
+    return () => {
+      cancelled = true;
+    };
+  }, [wpApiBaseUrl, wpProjectsEndpoint, studioConfigEndpoint]);
 
   const { themeId, setThemeId, themes: appearanceThemes } = useFabetsTheme();
 
@@ -1973,6 +3064,8 @@ export default function Studio() {
   const [activeMenuProp, setActiveMenuProp] = useState(null);
   const [sourceMenuId, setSourceMenuId] = useState(null);
   const [snapHighlight, setSnapHighlight] = useState({ visible: false, position: [0, 0, 0], quaternion: [0, 0, 0, 1], size: VOXEL_SIZE });
+  /** Tab „Gruppen“: Kopie der Auswahl (Voxel + Bemalung + Umfeld), nur diese Sitzung. */
+  const voxelClipboardRef = useRef(null);
   const [partPlacementUi, setPartPlacementUi] = useState({ active: false, ready: false, snapped: false });
   const [cursorHintPos, setCursorHintPos] = useState({ x: 40, y: 40 });
   const [loadingPropId, setLoadingPropId] = useState(null);
@@ -2044,7 +3137,14 @@ export default function Studio() {
   const lastPointerClientRef = useRef(null);
   const lastMousePosRef = useRef({ x: 0, y: 0 });
   const selectedSceneModelIdRef = useRef(null);
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const appModeRef = useRef(appMode);
+  appModeRef.current = appMode;
   const sceneModelsRef = useRef(sceneModels);
+  const voxelsRef = useRef(voxels);
+  const paintedFacesRef = useRef(paintedFaces);
+  const lastVoxelStructureFaceRef = useRef(null);
   const attachDepthCacheRef = useRef(new Map());
   const placementRafRef = useRef(null);
   const partDragActivationRef = useRef({ armed: false, startX: 0, startY: 0 });
@@ -2068,11 +3168,20 @@ export default function Studio() {
       setDemoProjects(incoming.filter((entry) => entry && typeof entry === 'object'));
       return true;
     } catch (error) {
+      fabetsWpWarnOnce(
+        'wp-demo-projects',
+        'Demo-Projekte: Laden fehlgeschlagen:',
+        error?.message || error,
+        'URL:',
+        wpProjectsEndpoint,
+      );
       return false;
     }
   }, [wpProjectsEndpoint]);
 
   useEffect(() => { sceneModelsRef.current = sceneModels; }, [sceneModels]);
+  useEffect(() => { voxelsRef.current = voxels; }, [voxels]);
+  useEffect(() => { paintedFacesRef.current = paintedFaces; }, [paintedFaces]);
   useEffect(() => { pendingPlacementModelIdRef.current = pendingPlacementModelId; }, [pendingPlacementModelId]);
   useEffect(() => {
     if (wpProjectsEndpoint) return;
@@ -2090,6 +3199,43 @@ export default function Studio() {
       localStorage.setItem(DEMO_PROJECTS_STORAGE_KEY, JSON.stringify(demoProjects));
     } catch (error) {}
   }, [demoProjects, wpProjectsEndpoint]);
+  useEffect(() => {
+    let cancelled = false;
+    loadSceneRenderGalleryFromIdb()
+      .then((idbItems) => {
+        if (cancelled) return;
+        if (idbItems.length) {
+          setSceneRenderGallery((prev) =>
+            mergeSceneRenderGalleryById(idbItems, prev).slice(0, MAX_SCENE_RENDER_GALLERY_ITEMS),
+          );
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setSceneRenderGalleryIdbReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  useEffect(() => {
+    if (!sceneRenderGalleryIdbReady) return;
+    const own = sceneRenderGallery.filter(
+      (s) => !s.pitchBundled && typeof s.image === 'string' && s.image.startsWith('data:image/'),
+    );
+    const trimmed = own.slice(0, MAX_SCENE_RENDER_GALLERY_ITEMS);
+    try {
+      localStorage.setItem(SCENE_RENDER_GALLERY_STORAGE_KEY, JSON.stringify(trimmed));
+    } catch (error) {
+      console.warn('Szene-Rendering-Galerie: Speichern in localStorage fehlgeschlagen (Speicherplatz?).', error);
+      setWpSaveMessage(
+        'Hinweis: Kurzspeicher (localStorage) voll — eigene Renderings liegen zusätzlich in IndexedDB; ggf. alte Bilder löschen.',
+      );
+    }
+    persistSceneRenderGalleryToIdb(trimmed).catch((e) => {
+      console.warn('Szene-Rendering-Galerie: IndexedDB speichern fehlgeschlagen.', e);
+    });
+  }, [sceneRenderGallery, sceneRenderGalleryIdbReady]);
   useEffect(() => {
     if (!wpProjectsEndpoint) return;
     fetchDemoProjectsFromWp();
@@ -2112,6 +3258,61 @@ export default function Studio() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      let local = emptyMenuEditorNameMaps();
+      try {
+        const idbMaps = await loadMenuEditorNamesFromIdb();
+        if (idbMaps && typeof idbMaps === 'object') local = idbMaps;
+      } catch (_) {}
+      if (!cancelled) setMenuEditorDisplayNames(local);
+
+      if (!studioConfigEndpoint) return;
+      try {
+        const res = await fetch(`${studioConfigEndpoint}?_t=${Date.now()}`, { cache: 'no-store' });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok || cancelled) {
+          if (!cancelled) {
+            fabetsWpWarnOnce(
+              'studio-config-http',
+              'studio-config:',
+              res.status,
+              studioConfigEndpoint,
+              '– Plugin aktiv und Route registriert?',
+            );
+          }
+          return;
+        }
+        const parsed = parseStudioConfigGetResponse(payload);
+        if (!parsed || cancelled) {
+          if (!cancelled) {
+            const slug = typeof payload?.code === 'string' ? payload.code : '';
+            const msg = typeof payload?.message === 'string' ? payload.message : '';
+            fabetsWpWarnOnce(
+              'studio-config-payload',
+              'studio-config: HTTP 200, aber keine nutzbaren menuLabels / ok:',
+              slug || msg || '(Prüfen: HTML-Fehlerseite oder fremdes JSON?)',
+              'URL:',
+              studioConfigEndpoint,
+            );
+          }
+          return;
+        }
+        setMenuEditorDisplayNames(parsed.maps);
+        setStudioPublicConfigUpdatedAt(parsed.updatedAt);
+        persistMenuEditorNamesToIdb(parsed.maps).catch(() => {});
+      } catch (e) {
+        if (!cancelled) fabetsWpWarnOnce('studio-config-exc', 'studio-config: Ausnahme', e?.message || e);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [studioConfigEndpoint]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (pitchDemoAssembliesHydrated) return undefined;
+    pitchDemoAssembliesHydrated = true;
+    (async () => {
       try {
         const db = await openFabetsStudioIdb();
         let cats = await idbGetAllFromStore(db, SUBGROUP_CATEGORIES_STORE);
@@ -2123,7 +3324,30 @@ export default function Studio() {
           cats = [def];
         }
         setSubgroupCategories(cats);
-        setSubgroupModules(mods);
+        let mergedMods = mods;
+        /** Öffentliche Demo-Baugruppen aus dem Bundle (öffentlich unter /pitch/) */
+        try {
+          const bundleRes = await fetch(publicAsset('pitch/bundled_assemblies.json'), { cache: 'no-store' });
+          if (bundleRes.ok) {
+            const rows = await bundleRes.json();
+            if (Array.isArray(rows)) {
+              const existing = new Set(mods.map((m) => m.id));
+              const add = rows
+                .filter((r) => r && typeof r === 'object' && r.id && !existing.has(r.id))
+                .map((r) => {
+                  const copy = JSON.parse(JSON.stringify(r));
+                  copy.pitchBundled = true;
+                  if (copy.thumbnailTextures) {
+                    copy.thumbnail = resolveTextureSrc(copy.thumbnailTextures);
+                    delete copy.thumbnailTextures;
+                  }
+                  return copy;
+                });
+              mergedMods = add.length ? [...mods, ...add] : mods;
+            }
+          }
+        } catch (_) {}
+        setSubgroupModules(mergedMods);
         setSelectedSubgroupCategoryId((prev) => (cats.some((c) => c.id === prev) ? prev : cats[0].id));
       } catch (e) {
         console.warn('Fabets: Baugruppen (IndexedDB) laden fehlgeschlagen.', e);
@@ -2459,17 +3683,106 @@ export default function Studio() {
   };
 
   useEffect(() => {
-    fetch(process.env.PUBLIC_URL + '/data/fabets_catalog.json')
-      .then((res) => res.ok ? res.json() : Promise.reject('Catalog not found'))
-      .then((data) => {
-        if (data.catalog) { setCatalog(data.catalog); setCatalogJson(JSON.stringify(data.catalog, null, 2)); }
+    Promise.all([
+      fetch(publicAsset('data/fabets_catalog.json'))
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+      fetch(publicAsset('video/manifest.json'))
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+    ])
+      .then(([catalogPayload, videoManifest]) => {
+        if (catalogPayload == null || !catalogPayload.catalog) {
+          console.warn('Data Mode catalog konnte nicht geladen werden, benutze Default-Katalog.');
+        }
+        let baseCatalog = catalogPayload?.catalog || DEFAULT_CATALOG;
+        const vids = videoManifest?.videos;
+        if (vids?.length) {
+          baseCatalog = {
+            ...baseCatalog,
+            materials: mergeVideoManifestIntoMaterials(baseCatalog.materials, vids),
+          };
+        }
+        setCatalog(baseCatalog);
+        setCatalogJson(JSON.stringify(baseCatalog, null, 2));
       })
-      .catch(() => console.warn('Data Mode catalog konnte nicht geladen werden, benutze Default-Katalog.'));
+      .catch(() => {});
 
-    fetch(process.env.PUBLIC_URL + '/textures/manifest.json')
+    fetch(publicAsset('textures/manifest.json'))
       .then((res) => res.ok ? res.json() : Promise.reject('Texture manifest not found'))
       .then((data) => { if (data.categories) setTextureCatalog(data); })
       .catch(() => console.warn('Texture manifest konnte nicht geladen werden, benutze Default-Texturen.'));
+  }, []);
+
+  useEffect(() => {
+    setTextureThumbLoadFailed({});
+  }, [textureCatalog]);
+
+  const sceneRenderVisualSig = useMemo(
+    () => sceneRenderGallery.map((s) => `${s.id}:${String(s.image).slice(0, 96)}`).join('|'),
+    [sceneRenderGallery],
+  );
+  useEffect(() => {
+    setSceneRenderImageFailed({});
+  }, [sceneRenderVisualSig]);
+
+  const subgroupModsSig = useMemo(() => subgroupModules.map((m) => m.id).join(','), [subgroupModules]);
+  useEffect(() => {
+    setSubgroupModThumbFailed({});
+  }, [subgroupModsSig]);
+
+  const onTextureMenuThumbError = useCallback((materialId) => {
+    if (!materialId) return;
+    setTextureThumbLoadFailed((p) => (p[materialId] ? p : { ...p, [materialId]: true }));
+  }, []);
+
+  const onSceneRenderGalleryImageError = useCallback((shotId) => {
+    if (!shotId) return;
+    setSceneRenderImageFailed((p) => (p[shotId] ? p : { ...p, [shotId]: true }));
+  }, []);
+
+  const onSubgroupModThumbError = useCallback((modId) => {
+    if (!modId) return;
+    setSubgroupModThumbFailed((p) => (p[modId] ? p : { ...p, [modId]: true }));
+  }, []);
+
+  const visibleSceneRenderShots = useMemo(
+    () => sceneRenderGallery.filter((s) => !sceneRenderImageFailed[s.id]),
+    [sceneRenderGallery, sceneRenderImageFailed],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (pitchDemoRenderGalleryHydrated) return undefined;
+    pitchDemoRenderGalleryHydrated = true;
+    (async () => {
+      try {
+        const res = await fetch(publicAsset('pitch/render_manifest.json'), { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const items = Array.isArray(data?.items) ? data.items : [];
+        const mapped = items
+          .map((it) => {
+            const file = String(it?.file || '').replace(/^\/+/, '');
+            if (!file || !it?.id) return null;
+            return {
+              id: String(it.id),
+              image: publicAsset(`pitch/renders/${file}`),
+              createdAt: typeof it.createdAt === 'number' ? it.createdAt : Date.now(),
+              hasAlpha: !!it.hasAlpha,
+              pitchBundled: true,
+            };
+          })
+          .filter(Boolean);
+        if (!mapped.length || cancelled) return;
+        setSceneRenderGallery((prev) => {
+          const existing = new Set(prev.map((p) => p.id));
+          const add = mapped.filter((m) => m.id && !existing.has(m.id));
+          return add.length ? [...add, ...prev] : prev;
+        });
+      } catch (_) {}
+    })();
+    return () => { cancelled = true; };
   }, []);
 
   const handleTabChange = (tabId) => {
@@ -2477,7 +3790,17 @@ export default function Studio() {
     if (tabId === TABS.PROPS) setAppMode(APP_MODES.PROPS);
     else setAppMode(APP_MODES.STRUCTURE);
     setActiveColor(null);
+    if (tabId !== TABS.MATERIALS) setTextureGalleryOpen(false);
   };
+
+  useEffect(() => {
+    if (!textureGalleryOpen) return;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setTextureGalleryOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [textureGalleryOpen]);
 
   const subgroupModulesByCategory = useMemo(() => {
     const m = new Map();
@@ -2526,6 +3849,112 @@ export default function Studio() {
     }
   }, [subgroupCategories, subgroupModules]);
 
+  const pushFullMenuLabelsToWp = useCallback(
+    async (maps, { silent } = {}) => {
+      if (!studioConfigEndpoint || !fabetsEffectiveApiKey) {
+        if (!silent) {
+          setWpSaveMessage(
+            'Menü-Anzeigenamen: Server-URL oder API-Key fehlt (Session-Key unter Projects setzen oder REACT_APP_USDZ_MAIL_API_KEY im Build).',
+          );
+        }
+        return null;
+      }
+      try {
+        const data = await fabetsRestPutStudioConfig(studioConfigEndpoint, fabetsEffectiveApiKey, {
+          catalogMaterialNames: maps.catalogMaterialNames || {},
+          textureNames: maps.textureNames || {},
+        });
+        if (typeof data.updatedAt === 'number') setStudioPublicConfigUpdatedAt(data.updatedAt);
+        if (!silent) {
+          setWpSaveMessage('Menü-Anzeigenamen auf dem Server gespeichert (öffentlich für alle Clients nach Neu-Laden).');
+        }
+        return data;
+      } catch (e) {
+        const msg = e?.message || String(e);
+        setWpSaveMessage(`Menü-Anzeigenamen: Server speichern fehlgeschlagen — ${msg}`);
+        return null;
+      }
+    },
+    [studioConfigEndpoint, fabetsEffectiveApiKey],
+  );
+
+  const applyFabetsSessionApiKey = useCallback(() => {
+    try {
+      const v = fabetsSessionApiKeyDraft.trim();
+      if (!v) sessionStorage.removeItem(FABETS_SESSION_API_KEY_STORAGE);
+      else sessionStorage.setItem(FABETS_SESSION_API_KEY_STORAGE, v);
+      setFabetsSessionKeyVersion((n) => n + 1);
+      setFabetsSessionApiKeyDraft('');
+      setWpSaveMessage(
+        v
+          ? 'Fabets-API-Key für diese Registerkarte aktiv (Session). Uploads und gemeinsame Menü-Labels nutzen ihn.'
+          : 'Sitzungs-API-Key entfernt; es gilt wieder der Build-Key (falls gesetzt).',
+      );
+    } catch {
+      setWpSaveMessage('Session-Storage für API-Key nicht verfügbar.');
+    }
+  }, [fabetsSessionApiKeyDraft]);
+
+  const reloadStudioMenuLabelsFromServer = useCallback(async () => {
+    if (!studioConfigEndpoint) {
+      setWpSaveMessage('WordPress-API-Basis-URL fehlt (REACT_APP_WP_API_BASE / REACT_APP_WP_URL).');
+      return;
+    }
+    try {
+      const res = await fetch(`${studioConfigEndpoint}?_t=${Date.now()}`, { cache: 'no-store' });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload?.error || `HTTP ${res.status}`);
+      const parsed = parseStudioConfigGetResponse(payload);
+      if (!parsed) throw new Error('Ungültige Server-Antwort');
+      setMenuEditorDisplayNames(parsed.maps);
+      setStudioPublicConfigUpdatedAt(parsed.updatedAt);
+      await persistMenuEditorNamesToIdb(parsed.maps);
+      setWpSaveMessage('Menü-Anzeigenamen vom Server geladen.');
+    } catch (e) {
+      setWpSaveMessage(`Menü-Anzeigenamen: Laden fehlgeschlagen — ${e?.message || e}`);
+    }
+  }, [studioConfigEndpoint]);
+
+  const uploadCurrentMenuLabelsToServer = useCallback(async () => {
+    await pushFullMenuLabelsToWp(menuEditorDisplayNamesRef.current, { silent: false });
+  }, [pushFullMenuLabelsToWp]);
+
+  /** Nach Menü-Editor (Umbenennen): IndexedDB aktualisieren — Refs folgen nach flushSync dem aktuellen React-State. */
+  const persistSubgroupStoresToIdbFromRefs = useCallback(async () => {
+    try {
+      const db = await openFabetsStudioIdb();
+      await idbReplaceStoreContents(db, SUBGROUP_CATEGORIES_STORE, subgroupCategoriesRef.current || []);
+      await idbReplaceStoreContents(db, SUBGROUP_MODULES_STORE, subgroupModulesRef.current || []);
+    } catch (e) {
+      console.warn('Fabets: Baugruppen (IndexedDB) nach Menü-Editor konnte nicht geschrieben werden.', e);
+    }
+  }, []);
+
+  /** Nach Menü-Editor (Anzeigenamen Material/Textur): in IndexedDB, bleibt über Sitzungen erhalten. */
+  const persistLocalizedMenuLabels = useCallback(({ catalogMaterialId, textureItemId, displayName }) => {
+    const resolved = displayName != null ? String(displayName).trim() : '';
+    setMenuEditorDisplayNames((prev) => {
+      const nextCat = { ...prev.catalogMaterialNames };
+      const nextTex = { ...prev.textureNames };
+      if (catalogMaterialId != null) {
+        if (!resolved) delete nextCat[catalogMaterialId];
+        else nextCat[catalogMaterialId] = resolved;
+      }
+      if (textureItemId != null) {
+        if (!resolved) delete nextTex[textureItemId];
+        else nextTex[textureItemId] = resolved;
+      }
+      const next = { catalogMaterialNames: nextCat, textureNames: nextTex };
+      persistMenuEditorNamesToIdb(next).catch((e) => {
+        console.warn('Fabets: Menü-Anzeigenamen (IndexedDB) speichern fehlgeschlagen.', e);
+      });
+      queueMicrotask(() => {
+        pushFullMenuLabelsToWp(next, { silent: true });
+      });
+      return next;
+    });
+  }, [pushFullMenuLabelsToWp]);
+
   const handleSaveSelectedAsSubgroupModule = useCallback(async () => {
     if (!selectedVoxels.length) {
       alert('Bitte Voxel auswählen: links den Tab „Gruppen“ öffnen und in der Szene Voxel anklicken (Shift = mehrere). Klick auf den leeren Boden löscht die Auswahl.');
@@ -2537,24 +3966,18 @@ export default function Studio() {
       return;
     }
     const name = newSubgroupModuleName.trim() || `Modul ${new Date().toLocaleString('de-CH')}`;
-    const idSet = new Set(selectedVoxels);
-    const snapVoxels = voxels.filter((v) => idSet.has(v.id)).map((v) => JSON.parse(JSON.stringify(v)));
-    if (!snapVoxels.length) {
+    const snapshot = buildBaugruppeSnapshotFromSelectionIds(
+      voxels,
+      selectedVoxels,
+      paintedFaces,
+      sceneModels,
+      sceneProps,
+      pipeRuns,
+    );
+    if (!snapshot) {
       alert('Keine gültigen Voxel in der Auswahl.');
       return;
     }
-    const faces = {};
-    for (const vid of idSet) {
-      const prefix = `${vid}-`;
-      for (const [k, val] of Object.entries(paintedFaces)) {
-        if (k.startsWith(prefix)) faces[k] = JSON.parse(JSON.stringify(val));
-      }
-    }
-    const bbox0 = axisBoundsFromVoxels(voxels, idSet);
-    const bounds = bbox0 ? expandAxisBounds(bbox0, BAUGRUPPE_SCENE_MARGIN) : null;
-    const snapSceneModels = bounds ? collectSceneModelsForBaugruppe(sceneModels, bounds) : [];
-    const snapSceneProps = bounds ? collectScenePropsForBaugruppe(sceneProps, bounds) : [];
-    const snapPipeRuns = bounds ? collectPipeRunsForBaugruppe(pipeRuns, bounds) : [];
     let snapshotThumb = '';
     try {
       const c = domCanvasRef.current;
@@ -2567,11 +3990,11 @@ export default function Studio() {
       createdAt: Date.now(),
       fullScene: false,
       thumbnail: snapshotThumb,
-      voxels: snapVoxels,
-      paintedFaces: faces,
-      sceneModels: snapSceneModels,
-      sceneProps: snapSceneProps,
-      pipeRuns: snapPipeRuns,
+      voxels: snapshot.voxels,
+      paintedFaces: snapshot.paintedFaces,
+      sceneModels: snapshot.sceneModels,
+      sceneProps: snapshot.sceneProps,
+      pipeRuns: snapshot.pipeRuns,
     };
     try {
       const next = [...subgroupModules, row];
@@ -2605,7 +4028,140 @@ export default function Studio() {
     setPipeRuns((prev) => [...prev, ...remapped.pipeRuns]);
   }, []);
 
+  const handleLinearDuplicateSelected = useCallback(() => {
+    if (!selectedVoxels.length) {
+      alert(
+        'Bitte zuerst Voxel auswählen (Tab „Gruppen“, in der Szene mit Shift mehrere anklicken). Klick auf leeren Boden löscht die Auswahl.',
+      );
+      return;
+    }
+    const copies = Math.min(48, Math.max(1, Math.floor(Number(linearDupCount) || 1)));
+    const snapshot = buildBaugruppeSnapshotFromSelectionIds(
+      voxels,
+      selectedVoxels,
+      paintedFaces,
+      sceneModels,
+      sceneProps,
+      pipeRuns,
+    );
+    if (!snapshot?.voxels?.length) {
+      alert('Auswahl konnte nicht dupliziert werden (keine gültigen Voxel).');
+      return;
+    }
+    const idSet = new Set(selectedVoxels);
+    const bbox0 = axisBoundsFromVoxels(voxels, idSet);
+    const axisLetter = String(linearDupAxis).replace(/^[+-]/, '').toLowerCase();
+    const span = baugruppeSpanAlongAxisChar(bbox0, axisLetter === 'y' ? 'y' : axisLetter === 'z' ? 'z' : 'x');
+    const sign = String(linearDupAxis).startsWith('-') ? -1 : 1;
+    const sx = axisLetter === 'x' ? sign * span : 0;
+    const sy = axisLetter === 'y' ? sign * span : 0;
+    const sz = axisLetter === 'z' ? sign * span : 0;
+
+    let addVoxels = [];
+    let addFaces = {};
+    let addModels = [];
+    let addProps = [];
+    let addPipes = [];
+    for (let k = 1; k <= copies; k += 1) {
+      const shifted = translateBaugruppeSnapshot(snapshot, sx * k, sy * k, sz * k);
+      const rem = remapBaugruppeForInsert(shifted);
+      addVoxels = addVoxels.concat(rem.voxels);
+      addFaces = { ...addFaces, ...rem.paintedFaces };
+      addModels = addModels.concat(rem.sceneModels);
+      addProps = addProps.concat(rem.sceneProps);
+      addPipes = addPipes.concat(rem.pipeRuns);
+    }
+
+    setVoxels((prev) => [...prev, ...addVoxels]);
+    setPaintedFaces((prev) => ({ ...prev, ...addFaces }));
+    setSceneModels((prev) => [...prev, ...addModels]);
+    setSceneProps((prev) => [...prev, ...addProps]);
+    setPipeRuns((prev) => [...prev, ...addPipes]);
+  }, [
+    selectedVoxels,
+    voxels,
+    paintedFaces,
+    sceneModels,
+    sceneProps,
+    pipeRuns,
+    linearDupAxis,
+    linearDupCount,
+  ]);
+
+  const copySelectedVoxelGroupToClipboard = useCallback(() => {
+    if (!selectedVoxels.length) {
+      alert(
+        'Bitte zuerst Voxel auswählen (Tab „Gruppen“, in der Szene mit Shift mehrere anklicken). Klick auf leeren Boden löscht die Auswahl.',
+      );
+      return;
+    }
+    const snapshot = buildBaugruppeSnapshotFromSelectionIds(
+      voxels,
+      selectedVoxels,
+      paintedFaces,
+      sceneModels,
+      sceneProps,
+      pipeRuns,
+    );
+    if (!snapshot?.voxels?.length) {
+      alert('Auswahl konnte nicht kopiert werden (keine gültigen Voxel).');
+      return;
+    }
+    voxelClipboardRef.current = snapshot;
+    setWpSaveMessage(
+      `Zwischenablage: ${snapshot.voxels.length} Voxel (Materialien / Props im Umfeld) — gleiche Achse wie „linear duplizieren“.`,
+    );
+  }, [selectedVoxels, voxels, paintedFaces, sceneModels, sceneProps, pipeRuns]);
+
+  const pasteVoxelClipboard = useCallback(() => {
+    const snap = voxelClipboardRef.current;
+    if (!snap?.voxels?.length) {
+      alert('Zwischenablage leer — zuerst „Auswahl kopieren“.');
+      return;
+    }
+    const idSet = new Set(snap.voxels.map((v) => v.id));
+    const bbox0 = axisBoundsFromVoxels(snap.voxels, idSet);
+    const axisLetter = String(linearDupAxis).replace(/^[+-]/, '').toLowerCase();
+    const span = baugruppeSpanAlongAxisChar(bbox0, axisLetter === 'y' ? 'y' : axisLetter === 'z' ? 'z' : 'x');
+    const sign = String(linearDupAxis).startsWith('-') ? -1 : 1;
+    const sx = axisLetter === 'x' ? sign * span : 0;
+    const sy = axisLetter === 'y' ? sign * span : 0;
+    const sz = axisLetter === 'z' ? sign * span : 0;
+    const shifted = translateBaugruppeSnapshot(snap, sx, sy, sz);
+    const rem = remapBaugruppeForInsert(shifted);
+    setVoxels((prev) => [...prev, ...rem.voxels]);
+    setPaintedFaces((prev) => ({ ...prev, ...rem.paintedFaces }));
+    setSceneModels((prev) => [...prev, ...rem.sceneModels]);
+    setSceneProps((prev) => [...prev, ...rem.sceneProps]);
+    setPipeRuns((prev) => [...prev, ...rem.pipeRuns]);
+    setWpSaveMessage('Zwischenablage eingefügt.');
+  }, [linearDupAxis]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      const tgt = String(e.target?.tagName || '').toLowerCase();
+      if (tgt === 'input' || tgt === 'textarea' || e.target?.isContentEditable) return;
+      if (activeTabRef.current !== TABS.GROUPS) return;
+      const k = String(e.key || '').toLowerCase();
+      if (k === 'c') {
+        e.preventDefault();
+        copySelectedVoxelGroupToClipboard();
+      } else if (k === 'v') {
+        e.preventDefault();
+        pasteVoxelClipboard();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [copySelectedVoxelGroupToClipboard, pasteVoxelClipboard]);
+
   const handleDeleteSubgroupModule = useCallback(async (modId) => {
+    const target = subgroupModules.find((m) => m.id === modId);
+    if (target?.pitchBundled) {
+      alert('Dieses Modul ist ein mitgeliefertes Beispiel und kann hier nicht gelöscht werden.');
+      return;
+    }
     const next = subgroupModules.filter((m) => m.id !== modId);
     try {
       const db = await openFabetsStudioIdb();
@@ -2675,6 +4231,7 @@ export default function Studio() {
       transformIndex: 0,
       color: null,
       librarySurfaceMaterial: null,
+      librarySurfacePlanarRotationSteps: 0,
       placementMode: 'menu_part',
       partLibrarySourceId: sourceId != null ? String(sourceId) : null,
     };
@@ -2747,10 +4304,10 @@ export default function Studio() {
     setSceneModels((prev) => {
       const root = prev.find((m) => m.id === modelId);
       if (!root || !Array.isArray(root.position) || root.position.length < 3) {
-        return prev.map((m) => (m.id === modelId ? { ...m, color: nextColor, librarySurfaceMaterial: null } : m));
+        return prev.map((m) => (m.id === modelId ? { ...m, color: nextColor, librarySurfaceMaterial: null, librarySurfacePlanarRotationSteps: 0 } : m));
       }
       if (!isMirrorXActive && !isMirrorZActive) {
-        return prev.map((m) => (m.id === modelId ? { ...m, color: nextColor, librarySurfaceMaterial: null } : m));
+        return prev.map((m) => (m.id === modelId ? { ...m, color: nextColor, librarySurfaceMaterial: null, librarySurfacePlanarRotationSteps: 0 } : m));
       }
       const keys = new Set(expandSymmetricWorldPositions(root.position, isMirrorXActive, isMirrorZActive).map(posKey4));
       const rootUrl = String(root.url || '');
@@ -2759,7 +4316,7 @@ export default function Studio() {
         if (!Array.isArray(m.position) || m.position.length < 3) return m;
         if (m.type !== rootType) return m;
         if (rootUrl && String(m.url || '') !== rootUrl) return m;
-        return keys.has(posKey4(m.position)) ? { ...m, color: nextColor, librarySurfaceMaterial: null } : m;
+        return keys.has(posKey4(m.position)) ? { ...m, color: nextColor, librarySurfaceMaterial: null, librarySurfacePlanarRotationSteps: 0 } : m;
       });
     });
   }, [activeColor, isMirrorXActive, isMirrorZActive]);
@@ -3411,47 +4968,148 @@ export default function Studio() {
 
   const rotateSceneModel = (modelId, direction = 1, axis = 'y') => {
     if (!modelId) return;
-    setSceneModels((prev) => prev.map((model) => {
-      if (model.id !== modelId) return model;
-      if (model?.type === 'TEST_WEIGHT') {
-        return { ...model, transformIndex: ((model.transformIndex || 0) + direction + 24) % 24 };
+    const bumpTi = (m) => ((m.transformIndex || 0) + direction + 24) % 24;
+
+    setSceneModels((prev) => {
+      const target = prev.find((m) => m.id === modelId);
+      if (!target) return prev;
+
+      if (target.type === 'TEST_WEIGHT') {
+        return prev.map((m) => (m.id === modelId ? { ...m, transformIndex: bumpTi(m) } : m));
       }
-      if (model?.placementMode === 'menu_part') {
-        const steps = Array.isArray(model.rotationSteps) ? model.rotationSteps : [0, 0, 0];
-        const axisIndex = axis === 'x' ? 0 : (axis === 'z' ? 2 : 1);
-        const nextSteps = [...steps];
-        nextSteps[axisIndex] = (nextSteps[axisIndex] + direction + 4) % 4;
-        const nextQuat = new THREE.Quaternion().setFromEuler(
-          new THREE.Euler(
-            nextSteps[0] * (Math.PI / 2),
-            nextSteps[1] * (Math.PI / 2),
-            nextSteps[2] * (Math.PI / 2),
-            'XYZ'
-          )
-        );
+
+      if (target.placementMode === 'menu_part') {
+        return prev.map((model) => {
+          if (model.id !== modelId) return model;
+          const steps = Array.isArray(model.rotationSteps) ? model.rotationSteps : [0, 0, 0];
+          const axisIndex = axis === 'x' ? 0 : axis === 'z' ? 2 : 1;
+          const nextSteps = [...steps];
+          nextSteps[axisIndex] = (nextSteps[axisIndex] + direction + 4) % 4;
+          const nextQuat = new THREE.Quaternion().setFromEuler(
+            new THREE.Euler(
+              nextSteps[0] * (Math.PI / 2),
+              nextSteps[1] * (Math.PI / 2),
+              nextSteps[2] * (Math.PI / 2),
+              'XYZ',
+            ),
+          );
+          return {
+            ...model,
+            rotationSteps: nextSteps,
+            quaternion: [nextQuat.x, nextQuat.y, nextQuat.z, nextQuat.w],
+            transformIndex: bumpTi(model),
+          };
+        });
+      }
+
+      const gid = target.mirrorMenuPartGroupId;
+      if (gid) {
+        const groupMembers = prev.filter((m) => m.mirrorMenuPartGroupId === gid);
+        const lead = groupMembers.find((m) => m.mirrorMenuPartLead);
+        if (lead) {
+          const baseQ = menuPartMirrorPrimaryQuaternionFromMember(target);
+          const nextPrimaryQ = sceneModelApplyAxisStepQuaternion(baseQ, direction, axis);
+          const pq = [
+            Number(nextPrimaryQ.x.toFixed(6)),
+            Number(nextPrimaryQ.y.toFixed(6)),
+            Number(nextPrimaryQ.z.toFixed(6)),
+            Number(nextPrimaryQ.w.toFixed(6)),
+          ];
+          return prev.map((m) => {
+            if (m.mirrorMenuPartGroupId !== gid) return m;
+            if (m.mirrorMenuPartLead) {
+              return { ...m, quaternion: pq, transformIndex: bumpTi(m) };
+            }
+            const cq = mirrorQuaternionXZ(pq, !!m.mirrorMenuPartMx, !!m.mirrorMenuPartMz);
+            return { ...m, quaternion: cq, transformIndex: bumpTi(m) };
+          });
+        }
+      }
+
+      return prev.map((model) => {
+        if (model.id !== modelId) return model;
+        const ax =
+          axis === 'x'
+            ? new THREE.Vector3(1, 0, 0)
+            : axis === 'z'
+              ? new THREE.Vector3(0, 0, 1)
+              : new THREE.Vector3(0, 1, 0);
+        const delta = new THREE.Quaternion().setFromAxisAngle(ax, direction * (Math.PI / 2));
+        const qArr = Array.isArray(model.quaternion) ? model.quaternion : [0, 0, 0, 1];
+        const q = new THREE.Quaternion(qArr[0], qArr[1], qArr[2], qArr[3]);
+        if (!Number.isFinite(q.w) || q.lengthSq() < 1e-10) q.identity();
+        q.normalize();
+        q.premultiply(delta);
         return {
           ...model,
-          rotationSteps: nextSteps,
-          quaternion: [nextQuat.x, nextQuat.y, nextQuat.z, nextQuat.w],
-          transformIndex: ((model.transformIndex || 0) + direction + 24) % 24
+          quaternion: [q.x, q.y, q.z, q.w],
+          transformIndex: bumpTi(model),
         };
-      }
-      // Platzierte GLBs: SceneModelInstance nutzt `quaternion` — nur transformIndex zu aendern
-      // liess Räder/Tasten-Drehung nach Versetzen "einfrieren".
-      const ax = axis === 'x' ? new THREE.Vector3(1, 0, 0) : axis === 'z' ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
-      const delta = new THREE.Quaternion().setFromAxisAngle(ax, direction * (Math.PI / 2));
-      const qArr = Array.isArray(model.quaternion) ? model.quaternion : [0, 0, 0, 1];
-      const q = new THREE.Quaternion(qArr[0], qArr[1], qArr[2], qArr[3]);
-      if (!Number.isFinite(q.w) || q.lengthSq() < 1e-10) q.identity();
-      q.normalize();
-      q.premultiply(delta);
-      return {
-        ...model,
-        quaternion: [q.x, q.y, q.z, q.w],
-        transformIndex: ((model.transformIndex || 0) + direction + 24) % 24
-      };
-    }));
+      });
+    });
   };
+
+  const bumpLibrarySurfacePlanarRotation = useCallback((delta) => {
+    setSceneModels((prev) => {
+      const modelId = selectedSceneModelIdRef.current;
+      if (!modelId) return prev;
+      const root = prev.find((m) => m.id === modelId);
+      if (!root?.librarySurfaceMaterial) return prev;
+      const nextSteps = ((((root.librarySurfacePlanarRotationSteps ?? 0) + delta) % 4) + 4) % 4;
+      if (!isMirrorXActive && !isMirrorZActive) {
+        return prev.map((m) => (m.id === modelId ? { ...m, librarySurfacePlanarRotationSteps: nextSteps } : m));
+      }
+      if (!Array.isArray(root.position) || root.position.length < 3) {
+        return prev.map((m) => (m.id === modelId ? { ...m, librarySurfacePlanarRotationSteps: nextSteps } : m));
+      }
+      const keys = new Set(expandSymmetricWorldPositions(root.position, isMirrorXActive, isMirrorZActive).map(posKey4));
+      const rootUrl = String(root.url || '');
+      const rootType = root.type;
+      return prev.map((m) => {
+        if (!Array.isArray(m.position) || m.position.length < 3) return m;
+        if (m.type !== rootType) return m;
+        if (rootUrl && String(m.url || '') !== rootUrl) return m;
+        return keys.has(posKey4(m.position)) ? { ...m, librarySurfacePlanarRotationSteps: nextSteps } : m;
+      });
+    });
+  }, [isMirrorXActive, isMirrorZActive]);
+
+  const bumpVoxelFaceTextureRotation = useCallback((voxelId, faceIndex, delta) => {
+    setPaintedFaces((prev) => {
+      const normalizeFd = (raw) =>
+        typeof raw === 'string' ? { shape: TOOLS.SHAPE_PANEL, material: raw } : { ...raw };
+      const rootKey = `${voxelId}-${faceIndex}`;
+      const rootRaw = prev[rootKey];
+      if (!rootRaw) return prev;
+      const base = normalizeFd(rootRaw);
+      const cur = ((((Number(base.textureRotSteps) || 0) + delta) % 4) + 4) % 4;
+      const updated = { ...base, textureRotSteps: cur };
+      const next = { ...prev, [rootKey]: updated };
+      const voxList = voxelsRef.current || [];
+      const source = voxList.find((v) => v.id === voxelId);
+      if (!source || (!isMirrorXActive && !isMirrorZActive)) return next;
+
+      for (const [mx, mz] of mirrorPaintTransformPairs(isMirrorXActive, isMirrorZActive)) {
+        const p = mirrorWorldPositionXZ(source.position, mx, mz);
+        const twin = voxList.find((w) => posKey4(w.position) === posKey4(p));
+        if (!twin) continue;
+        const f2 = mirroredFaceIndexXZ(faceIndex, mx, mz);
+        const twinKey = `${twin.id}-${f2}`;
+        const twinRaw = prev[twinKey];
+        if (!twinRaw) continue;
+        next[twinKey] = { ...normalizeFd(twinRaw), textureRotSteps: cur };
+      }
+      return next;
+    });
+  }, [isMirrorXActive, isMirrorZActive]);
+
+  const bumpVoxelFaceTextureRotationRef = useRef(bumpVoxelFaceTextureRotation);
+  bumpVoxelFaceTextureRotationRef.current = bumpVoxelFaceTextureRotation;
+
+  const rotateSceneModelRef = useRef(rotateSceneModel);
+  rotateSceneModelRef.current = rotateSceneModel;
+  const bumpLibrarySurfacePlanarRotationRef = useRef(bumpLibrarySurfacePlanarRotation);
+  bumpLibrarySurfacePlanarRotationRef.current = bumpLibrarySurfacePlanarRotation;
 
   const handleSceneModelWheel = (event) => {
     if (!isPropsMode) return;
@@ -3489,7 +5147,18 @@ export default function Studio() {
     if (modelId == null) return;
     if (!isMirrorXActive && !isMirrorZActive) {
       setSceneModels((prev) =>
-        prev.map((m) => (m.id === modelId && m.placementMode === 'menu_part' ? { ...m, placementMode: undefined } : m))
+        prev.map((m) =>
+          m.id === modelId && m.placementMode === 'menu_part'
+            ? {
+                ...m,
+                placementMode: undefined,
+                mirrorMenuPartGroupId: undefined,
+                mirrorMenuPartLead: undefined,
+                mirrorMenuPartMx: undefined,
+                mirrorMenuPartMz: undefined,
+              }
+            : m,
+        ),
       );
       return;
     }
@@ -3498,6 +5167,7 @@ export default function Studio() {
       if (!model || model.placementMode !== 'menu_part') return prev;
       const pos = model.position;
       const quat = Array.isArray(model.quaternion) ? model.quaternion : [0, 0, 0, 1];
+      const groupId = THREE.MathUtils.generateUUID();
       const extras = [];
       for (const [mx, mz] of mirrorPaintTransformPairs(isMirrorXActive, isMirrorZActive)) {
         const newPos = mirrorWorldPositionXZ(pos, mx, mz);
@@ -3511,10 +5181,28 @@ export default function Studio() {
           transformIndex: model.transformIndex ?? 0,
           color: model.color ?? null,
           librarySurfaceMaterial: model.librarySurfaceMaterial ?? null,
+          librarySurfacePlanarRotationSteps: model.librarySurfacePlanarRotationSteps ?? 0,
           partLibrarySourceId: model.partLibrarySourceId != null ? String(model.partLibrarySourceId) : null,
+          mirrorMenuPartGroupId: groupId,
+          mirrorMenuPartLead: false,
+          mirrorMenuPartMx: mx,
+          mirrorMenuPartMz: mz,
         });
       }
-      return prev.map((m) => (m.id === modelId ? { ...m, placementMode: undefined } : m)).concat(extras);
+      return prev
+        .map((m) =>
+          m.id === modelId
+            ? {
+                ...m,
+                placementMode: undefined,
+                mirrorMenuPartGroupId: groupId,
+                mirrorMenuPartLead: true,
+                mirrorMenuPartMx: false,
+                mirrorMenuPartMz: false,
+              }
+            : m,
+        )
+        .concat(extras);
     });
   }, [isMirrorXActive, isMirrorZActive]);
 
@@ -4114,9 +5802,20 @@ export default function Studio() {
       alert('Bitte zuerst ein GLB-Modell hochladen.');
       return;
     }
-    const previewCanvas = thumbPreviewCanvasRef.current;
+    /** Canvas onCreated kann einen Frame später kommen — kurz pollen, erst dann toDataURL */
+    let previewCanvas = thumbPreviewCanvasRef.current;
+    for (let i = 0; i < 24 && (!previewCanvas || typeof previewCanvas.toDataURL !== 'function'); i += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      previewCanvas = thumbPreviewCanvasRef.current;
+    }
     if (!previewCanvas || typeof previewCanvas.toDataURL !== 'function') {
-      alert('Sucher ist noch nicht bereit. Bitte kurz erneut versuchen.');
+      alert(
+        'Sucher ist noch nicht bereit.\n\n' +
+          'Hinweise:\n' +
+          '• Den Sucherrahmen findest du im Tab „Projects“ unter „Admin: Prop Upload“ (nicht unter „Props“).\n' +
+          '• Dafür muss beim Build REACT_APP_ENABLE_ADMIN_UPLOADS=true gesetzt sein.\n' +
+          '• Unter „Props → Eigenes GLB“ kannst du nur in die Szene platzieren — ohne Sucher-Vorschau.',
+      );
       return;
     }
     try {
@@ -4150,7 +5849,7 @@ export default function Studio() {
     const title = getUploadModelName();
     const description = formatPropInfoText(propMetaForm);
 
-    if (wpApiBaseUrl && WP_API_KEY) {
+    if (wpApiBaseUrl && fabetsEffectiveApiKey) {
       try {
         const fd = new FormData();
         fd.append('title', title);
@@ -4161,7 +5860,7 @@ export default function Studio() {
         fd.append('thumbnail', thumbBlob, 'thumbnail.png');
         const res = await fetch(`${wpApiBaseUrl}/fabets/v1/parts`, {
           method: 'POST',
-          headers: { 'X-Fabets-Key': WP_API_KEY },
+          headers: { 'X-Fabets-Key': fabetsEffectiveApiKey },
           body: fd,
         });
         const data = await res.json().catch(() => ({}));
@@ -4197,7 +5896,7 @@ export default function Studio() {
       local: true,
     };
     setCustomLibraryParts((prev) => [newPart, ...prev]);
-    const wpTried = !!(wpApiBaseUrl && WP_API_KEY);
+    const wpTried = !!(wpApiBaseUrl && fabetsEffectiveApiKey);
     setWpSaveMessage(
       wpTried
         ? `Lokal gespeichert: ${newPart.name} (WordPress-Upload war fehlgeschlagen oder nicht möglich). Liste bleibt nach Neustart erhalten.`
@@ -4225,27 +5924,59 @@ export default function Studio() {
     addSceneModelAndStartDrag(runtimeGlbUrl, part.id, part.sourceMenuId || part.id);
   };
 
-  const handleMaterialImageUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type?.startsWith('image/')) { alert('Bitte eine Bilddatei wählen.'); return; }
-    const textureUrl = URL.createObjectURL(file);
-    const itemId = `upload-${Date.now()}`;
+  const appendUploadedTextureFilesFromList = useCallback((inputList, emptyHint) => {
+    const raw = Array.from(inputList || []);
+    if (raw.length === 0) return;
+    const files = raw.filter(isProbablyImageFile);
+    const skipped = raw.length - files.length;
+    if (files.length === 0) {
+      alert(
+        emptyHint ||
+          (skipped
+            ? 'Keine Bilddateien dabei — prüfen Sie die Formate oder wählen Sie nur Bilder.'
+            : 'Bitte mindestens eine Bilddatei wählen.'),
+      );
+      return;
+    }
+    const base = Date.now();
+    const newItems = files.map((file, i) => {
+      const textureUrl = URL.createObjectURL(file);
+      const itemId = `upload-${base}-${i}`;
+      return { id: itemId, name: file.name, path: textureUrl, thumb: textureUrl };
+    });
+    const lastId = newItems[newItems.length - 1].id;
     setTextureCatalog((prev) => {
       const categories = Array.isArray(prev?.categories) ? [...prev.categories] : [];
       const idx = categories.findIndex((c) => c.id === 'uploads');
-      const nextItem = { id: itemId, name: file.name, path: textureUrl, thumb: textureUrl };
       if (idx >= 0) {
-        categories[idx] = { ...categories[idx], items: [nextItem, ...(categories[idx].items || [])] };
+        categories[idx] = { ...categories[idx], items: [...newItems, ...(categories[idx].items || [])] };
       } else {
-        categories.unshift({ id: 'uploads', name: 'Uploads', items: [nextItem] });
+        categories.unshift({ id: 'uploads', name: 'Uploads', items: newItems });
       }
       return { ...prev, categories };
     });
-    setSelectedMaterial(itemId);
+    setSelectedMaterial(lastId);
     setActiveColor(null);
     setAppMode(APP_MODES.STRUCTURE);
-    setWpSaveMessage(`Materialbild hinzugefügt: ${file.name}`);
+    const msg =
+      files.length === 1
+        ? `Materialbild hinzugefügt: ${files[0].name}`
+        : `${files.length} Materialbilder hinzugefügt${skipped ? ` (${skipped} übersprungen)` : ''}`;
+    setWpSaveMessage(msg);
+  }, []);
+
+  const handleMaterialImageUpload = (e) => {
+    const list = e.target?.files;
+    appendUploadedTextureFilesFromList(list, null);
+    if (e.target) e.target.value = '';
+  };
+
+  const handleMaterialTextureFolderUpload = (e) => {
+    appendUploadedTextureFilesFromList(
+      e.target?.files,
+      'Im gewählten Ordner keine unterstützten Bilddateien gefunden.',
+    );
+    if (e.target) e.target.value = '';
   };
 
   const handleVoxelImport = (e) => {
@@ -4283,8 +6014,6 @@ export default function Studio() {
     const link = document.createElement('a'); link.href = dataUri; link.download = 'fabets_export.fabets'; link.click();
   };
 
-  const copySelectedVoxelGroup = () => { /* Voxel Copy Logik */ };
-  const exportCSV = () => { /* CSV Export Logik */ };
   const handleSaveToWordPress = async () => { /* WP Upload Logik */ };
   const applyProjectSnapshot = useCallback((snapshot) => {
     if (!snapshot || typeof snapshot !== 'object') return false;
@@ -4331,15 +6060,80 @@ export default function Studio() {
     }
     return true;
   }, []);
-  const captureSceneThumbnail = useCallback(() => {
+  const captureSceneThumbnail = useCallback((captureOpts = null) => {
     const canvas = domCanvasRef.current;
+    const gl = glRef.current;
+    const scene = sceneRef.current;
     if (!canvas || typeof canvas.toDataURL !== 'function') return null;
+    const transparent = !!(captureOpts && captureOpts.transparentBg);
+    let didPatchClear = false;
+    let prevBg = null;
+    const prevClearColor = new THREE.Color();
+    let prevAlpha = 1;
     try {
+      if (transparent && gl && scene) {
+        prevBg = scene.background;
+        gl.getClearColor(prevClearColor);
+        prevAlpha = gl.getClearAlpha();
+        scene.background = null;
+        gl.setClearColor(0x000000, 0);
+        didPatchClear = true;
+      }
+      if (transparent) {
+        return canvas.toDataURL('image/png');
+      }
       return canvas.toDataURL('image/jpeg', 0.8);
     } catch (error) {
       return null;
+    } finally {
+      if (didPatchClear && gl && scene) {
+        scene.background = prevBg;
+        gl.setClearColor(prevClearColor, prevAlpha);
+      }
     }
   }, []);
+
+  const addCurrentViewToSceneRenderGallery = useCallback(() => {
+    const pass = {
+      hideFloor: sceneRenderCaptureHideFloor,
+      hideGrid: sceneRenderCaptureHideGrid,
+      transparentBg: sceneRenderCaptureTransparentBg,
+    };
+    flushSync(() => {
+      setSuppressNavCubeForSceneCapture(true);
+      setRenderGalleryCapturePass(pass);
+    });
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const thumb = captureSceneThumbnail(pass);
+        flushSync(() => {
+          setSuppressNavCubeForSceneCapture(false);
+          setRenderGalleryCapturePass(null);
+        });
+        if (!thumb) {
+          alert('Screenshot konnte nicht erstellt werden. Bitte Ansicht kurz bewegen und erneut versuchen.');
+          return;
+        }
+        const id = `render-${Date.now()}`;
+        const hasAlpha = !!pass.transparentBg && String(thumb).startsWith('data:image/png');
+        setSceneRenderGallery((prev) => {
+          const next = [{ id, image: thumb, createdAt: Date.now(), hasAlpha }, ...prev];
+          return next.slice(0, MAX_SCENE_RENDER_GALLERY_ITEMS);
+        });
+        setWpSaveMessage(
+          hasAlpha
+            ? 'PNG mit Alphakanal in der Projekt-Galerie (ohne Navigationswürfel / ohne Hintergrundfläche).'
+            : 'Rendering in der Projekt-Galerie gespeichert (ohne Navigationswürfel).',
+        );
+      });
+    });
+  }, [
+    captureSceneThumbnail,
+    sceneRenderCaptureHideFloor,
+    sceneRenderCaptureHideGrid,
+    sceneRenderCaptureTransparentBg,
+  ]);
+
   const saveProject = (slot) => {
     const data = { voxels, paintedFaces, sceneProps, sceneModels, pipeRuns };
     try {
@@ -4454,7 +6248,7 @@ export default function Studio() {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...(WP_API_KEY ? { 'x-fabets-key': WP_API_KEY } : {}),
+              ...(fabetsEffectiveApiKey ? { 'x-fabets-key': fabetsEffectiveApiKey } : {}),
             },
             body: JSON.stringify(nextItem),
           });
@@ -4487,7 +6281,7 @@ export default function Studio() {
     subgroupCategories,
     subgroupModules,
     wpProjectsEndpoint,
-    WP_API_KEY,
+    fabetsEffectiveApiKey,
     fetchDemoProjectsFromWp,
     hdri,
     envIntensity,
@@ -4532,7 +6326,7 @@ export default function Studio() {
           const response = await fetch(`${wpProjectsEndpoint}/${encodeURIComponent(String(id))}`, {
             method: 'DELETE',
             headers: {
-              ...(WP_API_KEY ? { 'x-fabets-key': WP_API_KEY } : {})
+              ...(fabetsEffectiveApiKey ? { 'x-fabets-key': fabetsEffectiveApiKey } : {})
             }
           });
           if (!response.ok) {
@@ -4548,7 +6342,7 @@ export default function Studio() {
       setDemoProjects((prev) => prev.filter((demo) => demo.id !== id));
     };
     deleteAsync();
-  }, [wpProjectsEndpoint, WP_API_KEY, fetchDemoProjectsFromWp]);
+  }, [wpProjectsEndpoint, fabetsEffectiveApiKey, fetchDemoProjectsFromWp]);
 
   const clearLocalBaugruppenForAdmin = useCallback(async () => {
     const db = await openFabetsStudioIdb();
@@ -4672,8 +6466,9 @@ export default function Studio() {
 
     if (activeTab === TABS.MATERIALS) {
       const faceIndex = Math.floor(e.faceIndex / 2);
+      lastVoxelStructureFaceRef.current = { voxelId: id, faceIndex };
       setPaintedFaces((prev) => {
-        const payload = { shape: selectedShape, material: selectedMaterial };
+        const payload = { shape: selectedShape, material: selectedMaterial, textureRotSteps: 0 };
         const next = { ...prev, [`${id}-${faceIndex}`]: payload };
         const source = voxels.find((v) => v.id === id);
         if (!source || (!isMirrorXActive && !isMirrorZActive)) return next;
@@ -4905,7 +6700,7 @@ export default function Studio() {
       formData.append('email', targetEmail);
       formData.append('subject', `USDZ Export: ${wpProjectTitle || 'Mein Projekt'}`);
       formData.append('file', blob, usdzFileName);
-      if (WP_API_KEY) formData.append('api_key', WP_API_KEY);
+      if (fabetsEffectiveApiKey) formData.append('api_key', fabetsEffectiveApiKey);
 
       const response = await fetch(USDZ_EMAIL_ENDPOINT, {
         method: 'POST',
@@ -4950,13 +6745,38 @@ export default function Studio() {
       const targetTag = String(event?.target?.tagName || '').toLowerCase();
       if (targetTag === 'input' || targetTag === 'textarea' || event?.target?.isContentEditable) return;
       const key = String(event.key || '').toLowerCase();
-      if (!['r', 'q', 'e', 'arrowleft', 'arrowright', 'arrowup', 'arrowdown'].includes(key)) return;
       const modelId = selectedSceneModelIdRef.current;
+
+      if (modelId && (key === 'arrowleft' || key === 'arrowright')) {
+        const tabOk = activeTabRef.current === TABS.MATERIALS;
+        const modeOk = appModeRef.current === APP_MODES.STRUCTURE;
+        const dir = key === 'arrowleft' ? -1 : 1;
+        const texDelta = dir * (event.shiftKey ? 2 : 1);
+        if (tabOk && modeOk) {
+          const m = sceneModelsRef.current?.find((x) => x.id === modelId);
+          if (m?.librarySurfaceMaterial) {
+            event.preventDefault();
+            bumpLibrarySurfacePlanarRotationRef.current(texDelta);
+            return;
+          }
+          const lf = lastVoxelStructureFaceRef.current;
+          if (lf && lf.voxelId != null && lf.faceIndex != null) {
+            const pk = `${lf.voxelId}-${lf.faceIndex}`;
+            if (paintedFacesRef.current?.[pk]) {
+              event.preventDefault();
+              bumpVoxelFaceTextureRotationRef.current(lf.voxelId, lf.faceIndex, texDelta);
+              return;
+            }
+          }
+        }
+      }
+
+      if (!['r', 'q', 'e', 'arrowleft', 'arrowright', 'arrowup', 'arrowdown'].includes(key)) return;
       if (!modelId) return;
       event.preventDefault();
       const direction = (key === 'q' || key === 'arrowleft' || key === 'arrowdown') ? -1 : 1;
       const axis = (key === 'arrowup' || key === 'arrowdown') ? 'x' : 'y';
-      rotateSceneModel(modelId, direction, axis);
+      rotateSceneModelRef.current(modelId, direction, axis);
       // Kein applySceneModelDrag: sonst Raycast mit oft veralteter Mausposition → Prop springt auf falsche Voxelfläche.
       // Mausrad beim aktiven Drag: siehe handleSceneModelWheel (nur wenn isDragging).
     };
@@ -5093,11 +6913,21 @@ export default function Studio() {
     setIsPerspective(true);
   }, []);
 
+  const catalogMaterialsDisplayed = useMemo(
+    () => mergeCatalogMaterialDisplayNames(catalog.materials, menuEditorDisplayNames.catalogMaterialNames),
+    [catalog.materials, menuEditorDisplayNames.catalogMaterialNames],
+  );
+
+  const textureCatalogDisplayed = useMemo(
+    () => mergeTextureCatalogDisplayNames(textureCatalog, menuEditorDisplayNames.textureNames),
+    [textureCatalog, menuEditorDisplayNames.textureNames],
+  );
+
   const FORM_DEFS = useMemo(() => Object.fromEntries(catalog.panelForms.map(item => [item.id, item])), [catalog.panelForms]);
   
   const TEXTURE_DEFS = useMemo(() => {
     return Object.fromEntries(
-      textureCatalog.categories.flatMap((category) =>
+      textureCatalogDisplayed.categories.flatMap((category) =>
         category.items.map((item) => [
           item.id,
           {
@@ -5116,21 +6946,24 @@ export default function Studio() {
         ])
       )
     );
-  }, [textureCatalog]);
+  }, [textureCatalogDisplayed]);
 
-  const MATERIAL_DEFS = useMemo(() => ({ ...Object.fromEntries(catalog.materials.map(item => [item.id, item])), ...TEXTURE_DEFS }), [catalog.materials, TEXTURE_DEFS]);
+  const MATERIAL_DEFS = useMemo(() => ({
+    ...Object.fromEntries((catalogMaterialsDisplayed || []).map((item) => [item.id, item])),
+    ...TEXTURE_DEFS,
+  }), [catalogMaterialsDisplayed, TEXTURE_DEFS]);
 
   const applySurfaceMaterialToSceneModels = useCallback((modelId) => {
     if (!selectedMaterial) return;
     const matDef = MATERIAL_DEFS[selectedMaterial];
-    if (!matDef || matDef.type === 'video') return;
+    if (!matDef) return;
     setSceneModels((prev) => {
       const root = prev.find((m) => m.id === modelId);
       if (!root || !Array.isArray(root.position) || root.position.length < 3) {
-        return prev.map((m) => (m.id === modelId ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null } : m));
+        return prev.map((m) => (m.id === modelId ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null, librarySurfacePlanarRotationSteps: 0 } : m));
       }
       if (!isMirrorXActive && !isMirrorZActive) {
-        return prev.map((m) => (m.id === modelId ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null } : m));
+        return prev.map((m) => (m.id === modelId ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null, librarySurfacePlanarRotationSteps: 0 } : m));
       }
       const keys = new Set(expandSymmetricWorldPositions(root.position, isMirrorXActive, isMirrorZActive).map(posKey4));
       const rootUrl = String(root.url || '');
@@ -5139,20 +6972,47 @@ export default function Studio() {
         if (!Array.isArray(m.position) || m.position.length < 3) return m;
         if (m.type !== rootType) return m;
         if (rootUrl && String(m.url || '') !== rootUrl) return m;
-        return keys.has(posKey4(m.position)) ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null } : m;
+        return keys.has(posKey4(m.position)) ? { ...m, librarySurfaceMaterial: selectedMaterial, color: null, librarySurfacePlanarRotationSteps: 0 } : m;
       });
     });
   }, [selectedMaterial, isMirrorXActive, isMirrorZActive, MATERIAL_DEFS]);
 
-  const groupedMaterials = useMemo(() => {
+  const groupedSolidMaterials = useMemo(() => {
     const groups = {};
-    Object.values(MATERIAL_DEFS).forEach(mat => {
+    Object.values(MATERIAL_DEFS).forEach((mat) => {
+      if (!mat || mat.type === 'video') return;
       const cat = mat.category || 'Andere';
       if (!groups[cat]) groups[cat] = [];
       groups[cat].push(mat);
     });
     return groups;
   }, [MATERIAL_DEFS]);
+
+  const groupedVideoMaterials = useMemo(() => {
+    const groups = {};
+    Object.values(MATERIAL_DEFS).forEach((mat) => {
+      if (!mat || mat.type !== 'video') return;
+      const cat = mat.category || 'Video';
+      if (!groups[cat]) groups[cat] = [];
+      groups[cat].push(mat);
+    });
+    return groups;
+  }, [MATERIAL_DEFS]);
+
+  const textureGalleryItems = useMemo(() => {
+    return Object.values(MATERIAL_DEFS)
+      .filter((m) => m && m.type !== 'video')
+      .filter((m) => !m.thumb || !textureThumbLoadFailed[m.id])
+      .sort((a, b) => {
+        const au = a.textureCategoryId === 'uploads' ? 0 : 1;
+        const bu = b.textureCategoryId === 'uploads' ? 0 : 1;
+        if (au !== bu) return au - bu;
+        const ca = String(a.category || '');
+        const cb = String(b.category || '');
+        if (ca !== cb) return ca.localeCompare(cb, 'de');
+        return String(a.name || '').localeCompare(String(b.name || ''), 'de');
+      });
+  }, [MATERIAL_DEFS, textureThumbLoadFailed]);
 
   const voxelStressColors = useMemo(() => {
     if (!isStaticsActive) return {};
@@ -5712,9 +7572,11 @@ export default function Studio() {
               <div className="flex flex-col gap-panel-gap text-slate-700">
                 <div className={`${studioUi.card} p-4 space-y-2`}>
                   <h3 className={`${studioUi.sectionLabel}`}>Erscheinungsbild</h3>
-                  <p className="text-[10px] leading-snug text-[var(--fabets-on-surface-variant)]">
-                    Mehrere Gestaltungsvarianten (Farben, Kontrast). Auswahl wird nur in diesem Browser gespeichert.
-                  </p>
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <p className="text-[10px] leading-snug text-[var(--fabets-on-surface-variant)]">
+                      Mehrere Gestaltungsvarianten (Farben, Kontrast). Auswahl wird nur in diesem Browser gespeichert.
+                    </p>
+                  </LeftPanelBeginnerChrome>
                   <label className="sr-only" htmlFor="fabets-appearance-theme">
                     Erscheinungsbild
                   </label>
@@ -5730,9 +7592,11 @@ export default function Studio() {
                       </option>
                     ))}
                   </select>
-                  <p className="text-[9px] text-slate-500 leading-snug">
-                    {appearanceThemes.find((x) => x.id === themeId)?.description}
-                  </p>
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                    <p className="text-[9px] text-slate-500 leading-snug">
+                      {appearanceThemes.find((x) => x.id === themeId)?.description}
+                    </p>
+                  </LeftPanelBeginnerChrome>
                 </div>
                 <div className={`${studioUi.card} p-3 space-y-3`}>
                   <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
@@ -5803,7 +7667,11 @@ export default function Studio() {
                         ))}
                       </select>
                       {subgroupCategories.length === 0 ? (
-                        <p className="text-[10px] text-amber-700">Zuerst unter <strong>Gruppen</strong> einen Ordner anlegen.</p>
+                        <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                          <p className="text-[10px] text-amber-700">
+                            Zuerst unter <strong>Gruppen</strong> einen Ordner anlegen.
+                          </p>
+                        </LeftPanelBeginnerChrome>
                       ) : null}
                     </div>
                   )}
@@ -5862,6 +7730,147 @@ export default function Studio() {
                       WordPress-Backend speichert Szenen-Projekte serverseitig, wenn konfiguriert. Baugruppen bleiben lokal (IndexedDB).
                     </div>
                   </LeftPanelBeginnerChrome>
+                </div>
+
+                <div className={`${studioUi.card} p-3 space-y-3`}>
+                  <h3 className={studioUi.sectionLabel}>Rendering-Galerie (Projektordner)</h3>
+                  <div className="space-y-2 rounded border border-slate-200 bg-slate-50/80 p-2.5 text-[10px] text-slate-700">
+                    <label className="flex cursor-pointer items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={sceneRenderCaptureHideFloor}
+                        onChange={(e) => setSceneRenderCaptureHideFloor(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300"
+                      />
+                      <span>Bodenfläche beim Erfassen ausblenden</span>
+                    </label>
+                    <label className="flex cursor-pointer items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={sceneRenderCaptureHideGrid}
+                        onChange={(e) => setSceneRenderCaptureHideGrid(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300"
+                      />
+                      <span>Raster &amp; Achsen-Hilfslinien ausblenden</span>
+                    </label>
+                    <label className="flex cursor-pointer items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={sceneRenderCaptureTransparentBg}
+                        onChange={(e) => setSceneRenderCaptureTransparentBg(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300"
+                      />
+                      <span>
+                        Transparenter Hintergrund (<strong className="text-slate-800">PNG + Alpha</strong>)
+                      </span>
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={addCurrentViewToSceneRenderGallery}
+                    disabled={suppressNavCubeForSceneCapture}
+                    className="flex w-full items-center justify-center gap-2 rounded-md bg-slate-800 p-2.5 text-[10px] font-bold tracking-wider text-white shadow-sm transition-colors hover:bg-slate-700 disabled:cursor-wait disabled:opacity-60"
+                  >
+                    <Camera size={16} strokeWidth={2} aria-hidden />
+                    {suppressNavCubeForSceneCapture ? 'ERFASSE…' : 'AKTUELLE ANSICHT HINZUFÜGEN'}
+                  </button>
+                  {sceneRenderGallery.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">Noch keine Renderings — Kamera stellen, dann oben klicken.</div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between text-[10px] text-slate-500">
+                        <span>{visibleSceneRenderShots.length} Bild(er)</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!window.confirm('Alle eigenen Screenshots löschen? (Mitgelieferte Beispiele bleiben.)')) return;
+                            setSceneRenderGallery((prev) => prev.filter((s) => s.pitchBundled));
+                            try {
+                              localStorage.removeItem(SCENE_RENDER_GALLERY_STORAGE_KEY);
+                            } catch (_) {}
+                            setWpSaveMessage('Lokale Renderings gelöscht — mitgelieferte Galerie bleibt.');
+                          }}
+                          className="text-rose-600 hover:text-rose-700"
+                        >
+                          Eigene löschen
+                        </button>
+                      </div>
+                      {sceneRenderGallery.length > 0 && visibleSceneRenderShots.length === 0 ? (
+                        <div className="text-[11px] text-slate-500">
+                          Einträge vorhanden, aber keine Vorschau ladbar (mitgelieferte Bilder auf dem Server fehlen oder URL stimmt nicht).
+                        </div>
+                      ) : null}
+                      <div className="grid max-h-[min(50vh,24rem)] grid-cols-2 gap-2 overflow-y-auto pr-1">
+                        {visibleSceneRenderShots.map((shot) => (
+                          <div
+                            key={shot.id}
+                            className="overflow-hidden rounded border border-slate-200 bg-white"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => window.open(shot.image, '_blank', 'noopener,noreferrer')}
+                              className={`relative block aspect-[4/3] w-full ${shot.hasAlpha ? '' : 'bg-slate-100'}`}
+                              style={
+                                shot.hasAlpha
+                                  ? {
+                                      background:
+                                        'repeating-conic-gradient(#e2e8f0 0% 25%, #f8fafc 0% 50%) 50% / 14px 14px',
+                                    }
+                                  : undefined
+                              }
+                              title="Vollbild in neuem Tab"
+                            >
+                              <img
+                                src={shot.image}
+                                alt=""
+                                className="relative z-[1] h-full w-full object-cover"
+                                draggable={false}
+                                onError={() => onSceneRenderGalleryImageError(shot.id)}
+                              />
+                              {shot.hasAlpha ? (
+                                <span className="absolute left-1 top-1 z-[2] rounded bg-slate-900/75 px-1 py-px text-[8px] font-bold uppercase tracking-wide text-white">
+                                  PNG α
+                                </span>
+                              ) : null}
+                              {shot.pitchBundled ? (
+                                <span className="absolute right-1 top-1 z-[2] rounded bg-emerald-800/85 px-1 py-px text-[8px] font-bold uppercase tracking-wide text-white">
+                                  Beispiel
+                                </span>
+                              ) : null}
+                            </button>
+                            <div className="flex items-center justify-between gap-1 border-t border-slate-100 px-1 py-1">
+                              <span className="truncate text-[9px] text-slate-400" title={new Date(shot.createdAt).toLocaleString('de-CH')}>
+                                {new Date(shot.createdAt).toLocaleDateString('de-CH')}
+                              </span>
+                              <div className="flex shrink-0 gap-0.5">
+                                <a
+                                  href={shot.image}
+                                  download={`fabets-szene-${shot.id}.${shot.image.includes('.png') || shot.hasAlpha ? 'png' : 'jpg'}`}
+                                  className="inline-flex rounded p-1 text-slate-600 hover:bg-slate-100"
+                                  title="Herunterladen"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <Download size={14} strokeWidth={2} aria-hidden />
+                                </a>
+                                {!shot.pitchBundled ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSceneRenderGallery((prev) => prev.filter((s) => s.id !== shot.id));
+                                  }}
+                                  className="rounded p-1 text-rose-600 hover:bg-rose-50"
+                                  title="Entfernen"
+                                >
+                                  <X size={14} strokeWidth={2} aria-hidden />
+                                </button>
+                                ) : null}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 <div>
@@ -5926,6 +7935,72 @@ export default function Studio() {
                     </LeftPanelBeginnerChrome>
                   </div>
                 </div>
+
+                {isAdminUploadsEnabled && wpApiBaseUrl ? (
+                  <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                  <div className="rounded border border-amber-200/90 bg-amber-50/95 p-3 space-y-2 text-[11px] text-amber-950">
+                    <h3 className="text-xs font-bold text-amber-900 uppercase tracking-wider">
+                      Admin: WordPress — gemeinsame Labels
+                    </h3>
+                    <p className="text-[10px] leading-snug text-amber-950/85">
+                      Derselbe API-Key wie unter WordPress (Fabets USDZ). Optional hier pro Browser-Registerkarte eintragen — dann funktionieren Prop-Upload,
+                      Demo-Speicher und öffentliche Menü-Anzeigenamen von jedem Rechner ohne neuen Build. Feld leer lassen und &quot;Key übernehmen&quot;: Sitzungs-Key entfernen.
+                    </p>
+                    <label className="sr-only" htmlFor="fabets-session-api-key">
+                      Fabets API-Key (nur diese Registerkarte)
+                    </label>
+                    <input
+                      id="fabets-session-api-key"
+                      type="password"
+                      autoComplete="off"
+                      value={fabetsSessionApiKeyDraft}
+                      onChange={(e) => setFabetsSessionApiKeyDraft(e.target.value)}
+                      placeholder="API-Key (Session) oder leer für Build-Variable"
+                      className="w-full rounded border border-amber-300/80 bg-white p-2 text-xs text-slate-800 placeholder:text-slate-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={applyFabetsSessionApiKey}
+                      className="rounded bg-amber-800 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wide text-white hover:bg-amber-900"
+                    >
+                      Key übernehmen
+                    </button>
+                    <div className="border-t border-amber-200/80 pt-2 space-y-1.5">
+                      <div className="text-[10px] text-amber-950/80">
+                        API-Key aktiv:{' '}
+                        <span className="font-semibold">{fabetsEffectiveApiKey ? 'ja' : 'nein'}</span>
+                        {envWpApiKey ? ' · Build-Variable gesetzt' : null}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void reloadStudioMenuLabelsFromServer()}
+                          className="rounded border border-amber-400 bg-white px-2.5 py-1 text-[10px] font-semibold text-amber-950 hover:bg-amber-100/80"
+                        >
+                          Labels vom Server laden
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void uploadCurrentMenuLabelsToServer()}
+                          disabled={!fabetsEffectiveApiKey}
+                          className="rounded border border-amber-400 bg-white px-2.5 py-1 text-[10px] font-semibold text-amber-950 hover:bg-amber-100/80 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          Aktuelle Labels hochladen
+                        </button>
+                      </div>
+                      {studioPublicConfigUpdatedAt > 0 ? (
+                        <div className="text-[9px] text-amber-900/75">
+                          Letzte bekannte Server-Version: {new Date(studioPublicConfigUpdatedAt).toLocaleString('de-CH')}
+                        </div>
+                      ) : (
+                        <div className="text-[9px] text-amber-900/60">
+                          Zeitstempel erscheint nach erfolgreichem Laden oder Speichern.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  </LeftPanelBeginnerChrome>
+                ) : null}
 
                 {isAdminUploadsEnabled && (
                 <div className="rounded border border-slate-200 bg-white p-3 space-y-3">
@@ -6197,6 +8272,7 @@ export default function Studio() {
                     <strong className="text-slate-600">Gesamte Szene oder Szenen-Projekt:</strong> unter <strong className="text-slate-600">Projects → Szene speichern</strong> („Baugruppe / Assembly“) mit Vorschaubild ablegen.
                     {' '}
                     <strong className="text-slate-600">Teilmenge:</strong> bei diesem Tab in der Szene Voxel anklicken (Shift = mehrere); es werden automatisch Objekte im Umkreis mit erfasst (ohne Mannikin, Stativ, Palette). Klick auf leeren Boden löscht die Auswahl.
+                    Unterhalb: <strong className="text-slate-600">linear duplizieren</strong> — Kopien der gleichen Baugruppe (inkl. bemalter Flächen) entlang ±X/Y/Z ohne Überlappung stapeln; jede Kopie hat neue IDs und kann später einzeln geändert oder gelöscht werden.
                   </p>
                   </LeftPanelBeginnerChrome>
                   <div className="text-[10px] text-slate-600">
@@ -6254,6 +8330,78 @@ export default function Studio() {
                   >
                     NUR AUSWAHL + UMKREIS SPEICHERN
                   </button>
+
+                  <div className="space-y-2 rounded-md border border-sky-100 bg-sky-50/60 p-2.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wide text-sky-950">Linear duplizieren</div>
+                    <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                      <p className="text-[9px] leading-snug text-sky-900/85">
+                        Die gleiche Auswahl wie oben können Sie per <strong className="text-sky-950">Zwischenablage</strong> kopieren/einfügen (inkl. bemalte Flächen); Versatz entlang der gewählten Achse wie bei linear duplizieren. Tastenkürzel im Tab „Gruppen“:{' '}
+                        <kbd className="rounded bg-white px-0.5 font-mono text-[8px]">Strg+C</kbd> /{' '}
+                        <kbd className="rounded bg-white px-0.5 font-mono text-[8px]">Strg+V</kbd>
+                        {' '}(ohne Konflikt — nur wenn kein Eingabefeld fokussiert ist).
+                      </p>
+                    </LeftPanelBeginnerChrome>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={copySelectedVoxelGroupToClipboard}
+                        disabled={!selectedVoxels.length}
+                        className="flex-1 min-w-[10rem] rounded-md border border-sky-700 bg-white py-2 text-[10px] font-bold tracking-wider text-sky-950 shadow-sm hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Auswahl kopieren
+                      </button>
+                      <button
+                        type="button"
+                        onClick={pasteVoxelClipboard}
+                        className="flex-1 min-w-[10rem] rounded-md border border-sky-700 bg-white py-2 text-[10px] font-bold tracking-wider text-sky-950 shadow-sm hover:bg-sky-100"
+                      >
+                        Einfügen
+                      </button>
+                    </div>
+                    <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                      <p className="text-[9px] leading-snug text-sky-900/85">
+                        Voxelauswahl (inkl. Paneele/Ort in der Schnappschuss-Box) wird um die <strong>berechnete Rasterbreite der Auswahl</strong> mehrfach nebeneinandergestellt — z. B. Rahmen entlang einer freien Achse.
+                      </p>
+                    </LeftPanelBeginnerChrome>
+                    <div className="flex flex-wrap items-end gap-2">
+                      <div className="min-w-[7rem] flex-1">
+                        <label className="mb-1 block text-[9px] font-semibold text-slate-600">Achse</label>
+                        <select
+                          value={linearDupAxis}
+                          onChange={(e) => setLinearDupAxis(e.target.value)}
+                          disabled={!selectedVoxels.length}
+                          className="w-full rounded border border-slate-200 bg-white p-1.5 text-[11px] text-slate-800 disabled:opacity-40"
+                        >
+                          <option value="+x">+X</option>
+                          <option value="-x">−X</option>
+                          <option value="+y">+Y</option>
+                          <option value="-y">−Y</option>
+                          <option value="+z">+Z</option>
+                          <option value="-z">−Z</option>
+                        </select>
+                      </div>
+                      <div className="w-[5rem]">
+                        <label className="mb-1 block text-[9px] font-semibold text-slate-600">Kopien</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={48}
+                          value={linearDupCount}
+                          onChange={(e) => setLinearDupCount(Math.min(48, Math.max(1, parseInt(e.target.value, 10) || 1)))}
+                          disabled={!selectedVoxels.length}
+                          className="w-full rounded border border-slate-200 bg-white p-1.5 text-[11px] text-slate-800 disabled:opacity-40"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleLinearDuplicateSelected}
+                      disabled={!selectedVoxels.length}
+                      className="w-full rounded-md border border-sky-600 bg-sky-600 py-2 text-[10px] font-bold tracking-wider text-white shadow-sm hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      AUSWAHL LINEAR KOPIEREN ({linearDupAxis}, {linearDupCount}×)
+                    </button>
+                  </div>
                 </div>
 
                 <div className="rounded border border-slate-200 bg-white p-3 space-y-3">
@@ -6266,6 +8414,9 @@ export default function Studio() {
                     <div className="max-h-[min(52vh,28rem)] space-y-4 overflow-y-auto pr-1">
                       {subgroupCategories.map((cat) => {
                         const mods = subgroupModulesByCategory.get(cat.id) || [];
+                        const modsVisible = mods.filter(
+                          (mod) => !mod.thumbnail || !subgroupModThumbFailed[mod.id],
+                        );
                         return (
                           <div key={cat.id} className="rounded border border-slate-200 bg-slate-50 p-2">
                             <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-2">
@@ -6300,9 +8451,13 @@ export default function Studio() {
                             </div>
                             {mods.length === 0 ? (
                               <div className="pt-2 text-[10px] text-slate-500">Noch keine Module.</div>
+                            ) : modsVisible.length === 0 ? (
+                              <div className="pt-2 text-[10px] text-slate-500">
+                                Keine ladbare Modul-Vorschau (Thumbnail-URLs fehlen oder 404).
+                              </div>
                             ) : (
                               <ul className="mt-2 space-y-2">
-                                {mods.map((mod) => (
+                                {modsVisible.map((mod) => (
                                   <li
                                     key={mod.id}
                                     className={`flex flex-wrap items-center gap-2 rounded border border-white bg-white/80 p-2 text-[11px] ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'cursor-pointer hover:ring-1 hover:ring-violet-200' : ''}`}
@@ -6314,13 +8469,23 @@ export default function Studio() {
                                   >
                                     {mod.thumbnail ? (
                                       <div className="h-12 w-12 shrink-0 overflow-hidden rounded border border-slate-200 bg-slate-100">
-                                        <img src={mod.thumbnail} alt="" className="h-full w-full object-cover" />
+                                        <img
+                                          src={mod.thumbnail}
+                                          alt=""
+                                          className="h-full w-full object-cover"
+                                          onError={() => onSubgroupModThumbError(mod.id)}
+                                        />
                                       </div>
                                     ) : (
                                       <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded border border-dashed border-[#cbd5e1] bg-slate-50 text-[9px] text-slate-400">—</div>
                                     )}
                                     <span className="min-w-0 flex-1 font-medium text-slate-800 inline-flex flex-wrap items-center gap-1">
                                       {mod.name}
+                                      {mod.pitchBundled ? (
+                                        <span className="rounded bg-emerald-100 px-1 py-px text-[9px] font-bold uppercase tracking-wide text-emerald-900 border border-emerald-200">
+                                          Beispiel
+                                        </span>
+                                      ) : null}
                                       {mod.fullScene ? (
                                         <span className="rounded bg-sky-100 px-1 py-px text-[9px] font-bold uppercase tracking-wide text-sky-800 border border-sky-200">Szene</span>
                                       ) : null}
@@ -6335,6 +8500,7 @@ export default function Studio() {
                                     >
                                       Einfügen
                                     </button>
+                                    {!mod.pitchBundled ? (
                                     <button
                                       type="button"
                                       onClick={() => handleDeleteSubgroupModule(mod.id)}
@@ -6342,6 +8508,7 @@ export default function Studio() {
                                     >
                                       Entfernen
                                     </button>
+                                    ) : null}
                                   </li>
                                 ))}
                               </ul>
@@ -6363,13 +8530,47 @@ export default function Studio() {
             {activeTab === TABS.MATERIALS && (
               <>
                 {isAdminUploadsEnabled && (
-                  <div className="mb-4">
-                    <label className="w-full inline-flex items-center justify-center rounded border border-slate-200 bg-white p-2 text-[10px] font-bold tracking-wider text-slate-700 cursor-pointer hover:bg-slate-50">
-                      FOTO/RELIEF-TEXTUR HOCHLADEN
-                      <input type="file" accept="image/*" onChange={handleMaterialImageUpload} className="hidden" />
+                  <div className="mb-3 space-y-2">
+                    <label className="flex w-full cursor-pointer flex-col items-center justify-center rounded border border-slate-200 bg-white p-2 text-center text-[10px] font-bold tracking-wider text-slate-700 hover:bg-slate-50">
+                      <span>BILDER HOCHLADEN (MEHRFACH)</span>
+                      <input
+                        type="file"
+                        accept="image/*,.heic,.heif"
+                        multiple
+                        onChange={handleMaterialImageUpload}
+                        className="hidden"
+                      />
                     </label>
+                    <label className="flex w-full cursor-pointer flex-col items-center justify-center rounded border border-dashed border-slate-300 bg-slate-50 p-2 text-center text-[10px] font-semibold tracking-wide text-slate-600 hover:bg-slate-100">
+                      <span>ORDNER MIT BILDERN WÄHLEN</span>
+                      <input
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={handleMaterialTextureFolderUpload}
+                        {...{ webkitdirectory: '', directory: '' }}
+                      />
+                    </label>
+                    <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                      <p className="text-[9px] leading-snug text-slate-500">
+                        <strong className="text-slate-600">Mehrere Einzelbilder:</strong> Im Dateidialog die erste Datei anklicken, dann weitere mit{' '}
+                        <strong>Strg</strong>+Klick (Windows) bzw. <strong>Cmd</strong>+Klick (Mac) markieren — oder einen Ordner wählen (alle darin
+                        erkannten Bilder werden übernommen). Auf manchen Smartphones erlaubt der Browser nur eine Datei pro Auswahl; dann Ordner-Option
+                        nutzen oder mehrfach hintereinander laden.
+                      </p>
+                    </LeftPanelBeginnerChrome>
                   </div>
                 )}
+                <div className="mb-3">
+                  <button
+                    type="button"
+                    onClick={() => setTextureGalleryOpen(true)}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded border border-slate-200 bg-slate-50 px-3 py-2.5 text-[10px] font-bold tracking-wider text-slate-800 hover:bg-slate-100"
+                  >
+                    <Images size={18} strokeWidth={2} className="shrink-0 text-slate-600" aria-hidden />
+                    TEXTUREN-GALERIE (SZENE)
+                  </button>
+                </div>
                 <div className="grid grid-cols-4 gap-2 mb-5">
                   {PAINT_SWATCHES.map((swatch) => (
                     <button
@@ -6388,42 +8589,110 @@ export default function Studio() {
                 </div>
                 <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
                 <p className="text-[10px] text-slate-500 leading-snug mb-2">
-                  GLB-Bibliotheksteile: Kachel wählen, dann auf eine Fläche mit Blender-Namen <strong className="text-slate-600">FabetsUV_…</strong> klicken (oder Custom Property <code className="text-[9px]">fabets_uv_paint</code>). Sonst wie gewohnt Voxelflächen anklicken.
+                  GLB-Bibliotheksteile: Kachel wählen (Bild oder untere Video-Reihe), dann auf <strong className="text-slate-600">FabetsUV_…</strong>{' '}
+                  (klassische UV; Video aktuell nur mit <strong className="text-slate-600">FabetsPlanar_…</strong>) oder auf{' '}
+                  <strong className="text-slate-600">FabetsPlanar_…</strong> (
+                  planare Projektion 0–1 über die Bounding-Box) klicken; alternativ{' '}
+                  <code className="text-[9px]">fabets_uv_paint</code> bzw.{' '}
+                  <code className="text-[9px]">fabets_planar_map</code> / Achse{' '}
+                  <code className="text-[9px]">fabets_planar_axes: xz|xy|yz</code>. Sonst Voxelflächen.
+                  {' '}Im Tab <strong className="text-slate-600">Materials</strong> mit Struktur-Modus:{' '}
+                  <strong className="text-slate-600">Pfeil links/rechts</strong> dreht jeweils 90° ({' '}<strong className="text-slate-600">Umschalttaste + Pfeil</strong> entspricht 180° auf einmal){' '}auf einem ausgewählten Bibliotheks-Teil{' '}
+                  (Bild oder Video auf <strong className="text-slate-600">FabetsPlanar_…</strong>) oder — wenn kein solches Teil gewählt — die zuletzt mit der Kachel bemalte{' '}
+                  <strong className="text-slate-600">Voxel-Kachel</strong> (PNG und Video, 90°‑Schritte oder Shift+Pfeil für 180°). Ohne gültiges Ziel drehen die Pfeile weiter das ausgewählte Modell.
                 </p>
                 </LeftPanelBeginnerChrome>
                 <div className="space-y-3">
-                  {Object.entries(groupedMaterials).map(([catName, items]) => (
-                    <div key={catName} className="grid grid-cols-2 gap-3">
-                      {items.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            if (isAdminUploadsEnabled && fabetsMenuEditorMode) {
-                              const tid = item.textureCategoryId;
-                              setFabetsMenuEditTarget(
-                                tid != null
-                                  ? { kind: 'material', source: 'texture', item, categoryId: tid }
-                                  : { kind: 'material', source: 'catalog', item },
-                              );
-                              return;
-                            }
-                            setSelectedMaterial(item.id);
-                            setActiveColor(null);
-                            setAppMode(APP_MODES.STRUCTURE);
-                          }}
-                          className={`aspect-square rounded overflow-hidden border-2 transition-colors ${selectedMaterial === item.id ? 'border-[var(--fabets-primary)]' : 'border-slate-200 hover:border-slate-400'} ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'ring-1 ring-violet-200/80' : ''}`}
-                          title={isAdminUploadsEnabled && fabetsMenuEditorMode ? `${item.name} (Menü-Editor)` : item.name}
-                        >
-                          {item.thumb ? (
-                            <img src={resolveTextureSrc(item.thumb)} alt={item.name} className="w-full h-full object-cover" />
-                          ) : (
-                            <div className="w-full h-full" style={{ backgroundColor: item.color || '#333' }}></div>
-                          )}
-                        </button>
+                  {Object.entries(groupedSolidMaterials).map(([catName, items]) => {
+                    const visible = items.filter((item) => !item.thumb || !textureThumbLoadFailed[item.id]);
+                    if (!visible.length) return null;
+                    return (
+                      <div key={catName} className="grid grid-cols-2 gap-3">
+                        {visible.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => {
+                              if (isAdminUploadsEnabled && fabetsMenuEditorMode) {
+                                const tid = item.textureCategoryId;
+                                setFabetsMenuEditTarget(
+                                  tid != null
+                                    ? { kind: 'material', source: 'texture', item, categoryId: tid }
+                                    : { kind: 'material', source: 'catalog', item },
+                                );
+                                return;
+                              }
+                              setSelectedMaterial(item.id);
+                              setActiveColor(null);
+                              setAppMode(APP_MODES.STRUCTURE);
+                            }}
+                            className={`aspect-square rounded overflow-hidden border-2 transition-colors ${selectedMaterial === item.id ? 'border-[var(--fabets-primary)]' : 'border-slate-200 hover:border-slate-400'} ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'ring-1 ring-violet-200/80' : ''}`}
+                            title={isAdminUploadsEnabled && fabetsMenuEditorMode ? `${item.name || item.path || item.id} (Menü-Editor)` : item.name || item.path || item.id}
+                          >
+                            {item.thumb ? (
+                              <img
+                                src={resolveTextureSrc(item.thumb)}
+                                alt=""
+                                className="w-full h-full object-cover"
+                                onError={() => onTextureMenuThumbError(item.id)}
+                              />
+                            ) : (
+                              <div className="w-full h-full" style={{ backgroundColor: item.color || '#333' }}></div>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })}
+                  {Object.keys(groupedVideoMaterials).length > 0 ? (
+                    <div className="space-y-2 border-t border-slate-200 pt-3 mt-1">
+                      <LeftPanelBeginnerChrome show={showLeftPanelTutorial}>
+                        <p className="text-[10px] font-bold tracking-wider text-slate-500 uppercase">
+                          Video (Voxel und GLB planar)
+                        </p>
+                        <p className="text-[9px] text-slate-500 leading-snug">
+                          Auf GLB: nur <strong className="text-slate-600">FabetsPlanar_…</strong>-Meshes (wie andere planare Textur). Klassische{' '}
+                          <strong className="text-slate-600">FabetsUV_…</strong> nutzt weiterhin Bild-Texturen.
+                        </p>
+                      </LeftPanelBeginnerChrome>
+                      {Object.entries(groupedVideoMaterials).map(([catName, items]) => (
+                        <div key={`vid-${catName}`} className="grid grid-cols-2 gap-3">
+                          {items.map((item) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => {
+                                if (isAdminUploadsEnabled && fabetsMenuEditorMode) {
+                                  setFabetsMenuEditTarget({ kind: 'material', source: 'catalog', item });
+                                  return;
+                                }
+                                setSelectedMaterial(item.id);
+                                setActiveColor(null);
+                                setAppMode(APP_MODES.STRUCTURE);
+                              }}
+                              className={`aspect-square rounded overflow-hidden border-2 transition-colors relative bg-black ${selectedMaterial === item.id ? 'border-[var(--fabets-primary)]' : 'border-slate-200 hover:border-slate-400'} ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'ring-1 ring-violet-200/80' : ''}`}
+                              title={
+                                isAdminUploadsEnabled && fabetsMenuEditorMode
+                                  ? `${item.name || item.id} (Menü-Editor)`
+                                  : `${item.name || item.id} — Voxel & FabetsPlanar-GLB`
+                              }
+                            >
+                              {item.src ? (
+                                <FabetsVideoMaterialMenuPreview srcRelative={item.src} previewKey={item.id} />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center bg-slate-900 text-[10px] font-semibold uppercase tracking-wide text-slate-400" aria-hidden>
+                                  Video
+                                </div>
+                              )}
+                              <span className="pointer-events-none absolute bottom-0 left-0 right-0 bg-black/55 px-1 py-0.5 text-[8px] font-semibold leading-tight text-white line-clamp-2 text-left">
+                                {item.name || item.id}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       ))}
                     </div>
-                  ))}
+                  ) : null}
                 </div>
               </>
             )}
@@ -6463,10 +8732,10 @@ export default function Studio() {
                   <button
                     type="button"
                     onClick={() => {
-                      const path = `${process.env.PUBLIC_URL || ''}/panel.glb`;
+                      const path = publicAsset('panel.glb');
                       const abs = typeof window !== 'undefined' ? new URL(path, window.location.href).href : path;
                       addSceneModelAndStartDrag(abs, 'Panel (Beispiel)', 'panel-glb-public');
-                      setWpSaveMessage('panel.glb aus public/ — Tab Materials: Kachel wählen, dann eine FabetsUV-…-Fläche antippen.');
+                      setWpSaveMessage('panel.glb aus public/ — Tab Materials: Kachel wählen (Bild oder Video), dann FabetsUV-… oder FabetsPlanar-…-Fläche antippen (Video nur planar).');
                     }}
                     className="w-full rounded-md border border-dashed border-[#94a3b8] bg-white py-2 text-[10px] font-semibold text-slate-600 hover:border-[#64748b] hover:bg-slate-50"
                   >
@@ -7016,6 +9285,73 @@ export default function Studio() {
               </div>
             </div>
           ) : null}
+          {textureGalleryOpen && activeTab === TABS.MATERIALS && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Texturengalerie"
+              className="absolute inset-0 z-[46] flex flex-col bg-slate-950/94 backdrop-blur-[2px]"
+            >
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 px-4 py-3 sm:px-6">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Lighttable</p>
+                  <h2 className="truncate text-sm font-semibold text-white sm:text-base">Alle Texturen &amp; Fotos</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTextureGalleryOpen(false)}
+                  className="shrink-0 rounded-full p-2 text-slate-300 hover:bg-white/10 hover:text-white"
+                  aria-label="Galerie schließen"
+                >
+                  <X size={22} strokeWidth={2} />
+                </button>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+                <div className="mx-auto grid max-w-6xl grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+                  {textureGalleryItems.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        if (isAdminUploadsEnabled && fabetsMenuEditorMode) {
+                          const tid = item.textureCategoryId;
+                          setFabetsMenuEditTarget(
+                            tid != null
+                              ? { kind: 'material', source: 'texture', item, categoryId: tid }
+                              : { kind: 'material', source: 'catalog', item },
+                          );
+                          return;
+                        }
+                        setSelectedMaterial(item.id);
+                        setActiveColor(null);
+                        setAppMode(APP_MODES.STRUCTURE);
+                        setTextureGalleryOpen(false);
+                      }}
+                      title={item.name || item.path || item.id}
+                      className={`group relative flex aspect-square flex-col overflow-hidden rounded-lg border-2 transition-colors ${selectedMaterial === item.id ? 'border-[var(--fabets-primary)] ring-2 ring-[var(--fabets-primary)]/30' : 'border-white/10 hover:border-white/30'} ${isAdminUploadsEnabled && fabetsMenuEditorMode ? 'ring-1 ring-violet-300/50' : ''} ${item.textureCategoryId === 'uploads' ? 'ring-1 ring-amber-200/40' : ''}`}
+                    >
+                      {item.thumb ? (
+                        <img
+                          src={resolveTextureSrc(item.thumb)}
+                          alt=""
+                          className="h-full w-full object-cover transition-transform group-hover:scale-[1.02]"
+                          draggable={false}
+                          onError={() => onTextureMenuThumbError(item.id)}
+                        />
+                      ) : (
+                        <div className="h-full w-full" style={{ backgroundColor: item.color || '#334155' }} />
+                      )}
+                      {item.textureCategoryId === 'uploads' ? (
+                        <span className="pointer-events-none absolute bottom-0 left-0 right-0 truncate bg-black/60 px-1.5 py-1 text-[8px] font-bold uppercase tracking-wide text-amber-100 backdrop-blur-[2px]">
+                          Upload
+                        </span>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
           {isStaticsActive && selectedWeightId && (
             <div className="absolute top-40 right-4 z-50 w-64 rounded-lg border border-slate-200 bg-white/90 p-4 shadow-sm backdrop-blur-sm">
               <label className="text-[10px] font-bold text-slate-600 mb-2 flex justify-between">
@@ -7057,7 +9393,7 @@ export default function Studio() {
               }
             }}
           >
-            <Canvas ref={canvasRef} onPointerUp={(event) => { handlePointerUp(event); requestAnimationFrame(() => { if (modelDragStateRef.current.isDragging) releaseSceneModelDrag(event); }); }} shadows gl={{ preserveDrawingBuffer: true }} onPointerMissed={(event) => { setPreviewVoxel(null); setTempVoxels([]); setIsDrawing(false); setStartPos(null); setExtrudeNormal(null); setStartPixels(null); if (modelDragStateRef.current.isDragging) releaseSceneModelDrag(event); }} onPointerMove={handleCanvasPointerMove} onPointerDown={handlePointerDown}             onCreated={({ scene, camera, gl }) => {
+            <Canvas ref={canvasRef} onPointerUp={(event) => { handlePointerUp(event); requestAnimationFrame(() => { if (modelDragStateRef.current.isDragging) releaseSceneModelDrag(event); }); }} shadows gl={{ preserveDrawingBuffer: true, alpha: true, antialias: true }} onPointerMissed={(event) => { setPreviewVoxel(null); setTempVoxels([]); setIsDrawing(false); setStartPos(null); setExtrudeNormal(null); setStartPixels(null); if (modelDragStateRef.current.isDragging) releaseSceneModelDrag(event); }} onPointerMove={handleCanvasPointerMove} onPointerDown={handlePointerDown}             onCreated={({ scene, camera, gl }) => {
               scene.background = new THREE.Color('#f5f5f7');
               activeCameraRef.current = camera;
               domCanvasRef.current = gl.domElement;
@@ -7073,7 +9409,7 @@ export default function Studio() {
                 <directionalLight position={[10, 15, 10]} intensity={1} castShadow />
                 <Environment
                   preset={hdri}
-                  background={showHdriBackground}
+                  background={showHdriBackground && !renderGalleryCapturePass?.transparentBg}
                   blur={envBlur}
                   environmentIntensity={envIntensity}
                   backgroundIntensity={showHdriBackground ? envIntensity : 1}
@@ -7476,13 +9812,13 @@ export default function Studio() {
                   </group>
                 </Suspense>
                 
-                {showFloor && !isCapturing && (
+                {showFloor && !isCapturing && !renderGalleryCapturePass?.hideFloor && (
                   <mesh userData={{ isGround: true }} rotation={[-Math.PI / 2, 0, 0]} position={[0, -VOXEL_SIZE / 2 + floorOffset, 0]} receiveShadow onClick={handleGroundClick} onDoubleClick={handleGroundDoubleClick} onPointerMove={handlePointerMove} onPointerDown={handlePointerDown} onPointerUp={handlePointerUp} onPointerOut={handlePointerOut}>
                     <planeGeometry args={[100, 100]} />
                     <meshStandardMaterial color="#f8f9fb" roughness={0.95} metalness={0.03} />
                   </mesh>
                 )}
-                {showGrid && (
+                {showGrid && !renderGalleryCapturePass?.hideGrid && (
                   <group position={[0, -VOXEL_SIZE / 2 + floorOffset + 0.0004, 0]}>
                     <Grid infiniteGrid fadeDistance={45} fadeStrength={1.5} cellSize={0.075} cellColor="#d1d5db" sectionSize={0.75} sectionColor="#94a3b8" />
                     <group>
@@ -7509,15 +9845,17 @@ export default function Studio() {
                     </group>
                   </group>
                 )}
-                <Suspense fallback={null}>
-                  <NavCubeGizmoHost
-                    cameraView={cameraView}
-                    orbitControlsRef={orbitControlsRef}
-                    setCameraPreset={setCameraPreset}
-                    onBeginOrbitDrag={onNavCubeBeginOrbitDrag}
-                    dragThresholdPx={VIEW_CUBE_DRAG_THRESHOLD_PX}
-                  />
-                </Suspense>
+                {!suppressNavCubeForSceneCapture && (
+                  <Suspense fallback={null}>
+                    <NavCubeGizmoHost
+                      cameraView={cameraView}
+                      orbitControlsRef={orbitControlsRef}
+                      setCameraPreset={setCameraPreset}
+                      onBeginOrbitDrag={onNavCubeBeginOrbitDrag}
+                      dragThresholdPx={VIEW_CUBE_DRAG_THRESHOLD_PX}
+                    />
+                  </Suspense>
+                )}
                 <ViewCubeOrbitSync resetEpoch={resetCam} cameraView={cameraView} setYaw={setViewCubeYaw} setPitch={setViewCubePitch} />
                 <OrbitControls
                   key={isPerspective ? 'orbit-persp' : 'orbit-ortho'}
@@ -7671,7 +10009,7 @@ export default function Studio() {
           target={fabetsMenuEditTarget}
           onClose={() => setFabetsMenuEditTarget(null)}
           wpApiBaseUrl={wpApiBaseUrl}
-          wpApiKey={WP_API_KEY}
+          wpApiKey={fabetsEffectiveApiKey}
           onRefreshParts={refetchPartLibrary}
           setCatalog={setCatalog}
           setTextureCatalog={setTextureCatalog}
@@ -7684,13 +10022,15 @@ export default function Studio() {
           handleDeleteSubgroupCategory={handleDeleteSubgroupCategory}
           wpProjectsEndpoint={wpProjectsEndpoint}
           fetchDemoProjectsFromWp={fetchDemoProjectsFromWp}
+          persistSubgroupStoresToIdb={persistSubgroupStoresToIdbFromRefs}
+          persistLocalizedMenuLabels={persistLocalizedMenuLabels}
         />
       )}
       {enableFabetsAdminSweeper && (
         <FabetsAdminSweeper
           wpApiBaseUrl={wpApiBaseUrl}
           wpProjectsEndpoint={wpProjectsEndpoint}
-          configuredApiKey={WP_API_KEY}
+          configuredApiKey={fabetsEffectiveApiKey}
           demoProjects={demoProjects}
           onRefreshDemos={fetchDemoProjectsFromWp}
           onRefreshParts={refetchPartLibrary}

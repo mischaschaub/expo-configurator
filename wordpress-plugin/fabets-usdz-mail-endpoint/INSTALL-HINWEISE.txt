@@ -1,0 +1,51 @@
+Fabets USDZ Mail Endpoint — Installations‑ZIP (WordPress)
+Aktuelle Pakete z. B.: fabets-usdz-mail-endpoint-v1.7.2-folder.zip | …-singlefile.zip
+(Version siehe Plugin‑Header fabets-usdz-mail-endpoint.php.)
+
+ZWEI ZIP‑VARIANTEN
+------------------
+A) Ordner‑ZIP …-folder.zip  
+   Enthält: wp-content/plugins/fabets-usdz-mail-endpoint/ … (Standard)
+
+B) Einzeldatei‑ZIP …-singlefile.zip  
+   Enthält nur fabets-usdz-mail-endpoint.php im ZIP‑Wurzelverzeichnis.  
+   WordPress legt die Datei direkt unter wp-content/plugins/ ab — oft die zuverlässigere
+   Variante, wenn bei (A) die Meldung kommt, die Plugindatei existiere nicht.
+
+INSTALLATION (Variante A)
+-------------------------
+1. WordPress → Plugins → Installieren → „Plugin hochladen“
+2. …-folder.zip wählen
+3. „Jetzt installieren“ → „Aktivieren“
+
+INSTALLATION (Variante B)
+-------------------------
+1. Gleicher Menüpfad, …-singlefile.zip hochladen
+2. Aktivieren — Plugin erscheint als eine Datei fabets-usdz-mail-endpoint.php
+
+WENN „PLUGIN EXISTIERT NICHT“ / „DATEI NICHT VORHANDEN“
+-------------------------------------------------------
+• Vorherige Reste löschen per FTP/SFTP unter wp-content/plugins/:
+  Ordner oder Datei namens fabets-usdz-mail-endpoint … entfernen, dann ZIP erneut.
+• Nur EINE ZIP‑Ebene: Im ZIP‑Root darf keine „Zwischen-Schachtel“ sein.
+  Korrekt: fabets-usdz-mail-endpoint/fabets-usdz-mail-endpoint.php  
+  Fehler:   fabets-…-release/fabets-usdz-mail-endpoint/… (doppeltes Verzeichnis)
+• Variante B (singlefile) verwenden.
+• Auf Linux‑Hosting Groß-/Kleinschreibung beachten (Ordner klein geschrieben).
+
+REST‑URL / SLASHES
+------------------
+Meta‑Tag durch Plugin (Frontend, wp_head):
+
+  <meta name="fabets-wp-rest-base" content="IHRE_SITE/wp-json">
+
+Wert aus WordPress rest_url(); Unterordner‑Installationen sind damit korrekt.
+
+Test: IHRE_SITE/wp-json/fabets/v1/admin/ping
+
+SPA braucht eine normale WP‑Seite mit Theme (wp_head). Statische HTML‑Seite ohne
+wp_head enthält keine Meta‑Zeile — dann weiter REACT_APP_WP_* oder Meta manuell.
+
+CACHE
+-----
+Nach Änderungen ggf. Seiten‑/Proxy‑Cache leeren.

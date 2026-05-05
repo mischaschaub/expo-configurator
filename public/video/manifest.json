@@ -1,0 +1,55 @@
+{
+  "videos": [
+    {
+      "id": "video__Cubical_man_dresses_samurai_panels_202605041958",
+      "filename": "Cubical_man_dresses_samurai_panels_202605041958.mp4",
+      "name": "Cubical man dresses samurai panels 202605041958",
+      "category": "Video",
+      "src": "video/Cubical_man_dresses_samurai_panels_202605041958.mp4"
+    },
+    {
+      "id": "video__Cubical_man_rides_cubical_dog_202605041957",
+      "filename": "Cubical_man_rides_cubical_dog_202605041957.mp4",
+      "name": "Cubical man rides cubical dog 202605041957",
+      "category": "Video",
+      "src": "video/Cubical_man_rides_cubical_dog_202605041957.mp4"
+    },
+    {
+      "id": "video__Cubical_man_rides_cubical_dog_202605041958",
+      "filename": "Cubical_man_rides_cubical_dog_202605041958.mp4",
+      "name": "Cubical man rides cubical dog 202605041958",
+      "category": "Video",
+      "src": "video/Cubical_man_rides_cubical_dog_202605041958.mp4"
+    },
+    {
+      "id": "video__Man_dog_horse_hunt_ship_202605042003",
+      "filename": "Man_dog_horse_hunt_ship_202605042003.mp4",
+      "name": "Man dog horse hunt ship 202605042003",
+      "category": "Video",
+      "src": "video/Man_dog_horse_hunt_ship_202605042003.mp4"
+    },
+    {
+      "id": "video__Man__dog__horse_chase_ship_202605042002",
+      "filename": "Man,_dog,_horse_chase_ship_202605042002.mp4",
+      "name": "Man, dog, horse chase ship 202605042002",
+      "category": "Video",
+      "src": "video/Man,_dog,_horse_chase_ship_202605042002.mp4"
+    },
+    {
+      "id": "video__screen",
+      "filename": "screen.mp4",
+      "name": "screen",
+      "category": "Video",
+      "src": "video/screen.mp4"
+    },
+    {
+      "id": "video__Texturer_runs_through_Manhattan_202605041959",
+      "filename": "Texturer_runs_through_Manhattan_202605041959.mp4",
+      "name": "Texturer runs through Manhattan 202605041959",
+      "category": "Video",
+      "src": "video/Texturer_runs_through_Manhattan_202605041959.mp4"
+    }
+  ],
+  "_generated": true,
+  "_note": "Auto-generiert von scripts/generate-video-manifest.js — nicht von Hand pflegen wenn ihr prebuild nutzt."
+}

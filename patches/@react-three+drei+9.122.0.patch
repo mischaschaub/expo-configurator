@@ -1,0 +1,19 @@
+diff --git a/node_modules/@react-three/drei/web/Html.js b/node_modules/@react-three/drei/web/Html.js
+index bd9677b..43504df 100644
+--- a/node_modules/@react-three/drei/web/Html.js
++++ b/node_modules/@react-three/drei/web/Html.js
+@@ -152,8 +152,12 @@ const Html = /* @__PURE__ */React.forwardRef(({
+         if (prepend) target.prepend(el);else target.appendChild(el);
+       }
+       return () => {
+-        if (target) target.removeChild(el);
+-        currentRoot.unmount();
++        try {
++          currentRoot.unmount();
++        } catch (_) {}
++        try {
++          if (el.parentNode) el.parentNode.removeChild(el);
++        } catch (_) {}
+       };
+     }
+   }, [target, transform]);

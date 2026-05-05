@@ -1,0 +1,17 @@
+{
+  "title": "Pitch — Beispiel-Renderings",
+  "items": [
+    {
+      "id": "pitch-render-example-01",
+      "file": "pitch-preview-01.png",
+      "createdAt": 1735689600000,
+      "hasAlpha": false
+    },
+    {
+      "id": "pitch-render-example-02",
+      "file": "pitch-preview-02.png",
+      "createdAt": 1735689700000,
+      "hasAlpha": false
+    }
+  ]
+}

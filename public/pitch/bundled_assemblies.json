@@ -1,0 +1,38 @@
+[
+  {
+    "id": "pitch-builtin-turm",
+    "categoryId": "cat-default",
+    "name": "Pitch: Säule (3 Voxel)",
+    "createdAt": 1735689600000,
+    "fullScene": true,
+    "thumbnailTextures": "pitch/assembly-thumb-tower.png",
+    "voxels": [
+      { "id": "pv1", "position": [0, 0.0375, 0], "scale": 1, "color": "#64748b", "quaternion": [0, 0, 0, 1] },
+      { "id": "pv2", "position": [0, 0.1125, 0], "scale": 1, "color": "#64748b", "quaternion": [0, 0, 0, 1] },
+      { "id": "pv3", "position": [0, 0.1875, 0], "scale": 1, "color": "#0ea5e9", "quaternion": [0, 0, 0, 1] }
+    ],
+    "paintedFaces": {},
+    "sceneModels": [],
+    "sceneProps": [],
+    "pipeRuns": []
+  },
+  {
+    "id": "pitch-builtin-balken",
+    "categoryId": "cat-default",
+    "name": "Pitch: Balken (5 Voxel)",
+    "createdAt": 1735689600000,
+    "fullScene": true,
+    "thumbnailTextures": "pitch/assembly-thumb-beam.png",
+    "voxels": [
+      { "id": "pb1", "position": [-0.15, 0.0375, 0], "scale": 1, "color": "#78716c", "quaternion": [0, 0, 0, 1] },
+      { "id": "pb2", "position": [-0.075, 0.0375, 0], "scale": 1, "color": "#78716c", "quaternion": [0, 0, 0, 1] },
+      { "id": "pb3", "position": [0, 0.0375, 0], "scale": 1, "color": "#78716c", "quaternion": [0, 0, 0, 1] },
+      { "id": "pb4", "position": [0.075, 0.0375, 0], "scale": 1, "color": "#78716c", "quaternion": [0, 0, 0, 1] },
+      { "id": "pb5", "position": [0.15, 0.0375, 0], "scale": 1, "color": "#78716c", "quaternion": [0, 0, 0, 1] }
+    ],
+    "paintedFaces": {},
+    "sceneModels": [],
+    "sceneProps": [],
+    "pipeRuns": []
+  }
+]

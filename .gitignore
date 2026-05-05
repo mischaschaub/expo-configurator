@@ -1,23 +1,43 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+# See https://help.github.com/articles/ignoring-files/
 
-# dependencies
+# Dependencies
 /node_modules
 /.pnp
 .pnp.js
 
-# testing
+# Testing / coverage
 /coverage
 
-# production
+# Production build (CRA)
 /build
 
-# misc
-.DS_Store
+# Environment & secrets (optional: commit `.env.example` with dummy values)
+.env
 .env.local
 .env.development.local
 .env.test.local
 .env.production.local
 
+# Logs & debug
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+*.log
+
+# Misc / OS
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editors & tooling caches
+.idea/
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.tsbuildinfo
+.eslintcache

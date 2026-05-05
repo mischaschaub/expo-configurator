@@ -19,6 +19,10 @@
     "web-vitals": "^3.5.0"
   },
   "scripts": {
+    "postinstall": "patch-package",
+    "textures:manifest": "node scripts/generate-texture-manifest.js",
+    "videos:manifest": "node scripts/generate-video-manifest.js",
+    "prebuild": "node scripts/generate-texture-manifest.js && node scripts/generate-video-manifest.js",
     "start": "react-scripts start",
     "build": "cross-env GENERATE_SOURCEMAP=false react-scripts build",
     "mail-server": "node server/usdz-mail-server.js",
@@ -46,6 +50,7 @@
     ]
   },
   "devDependencies": {
-    "cross-env": "^10.1.0"
+    "cross-env": "^10.1.0",
+    "patch-package": "^8.0.1"
   }
 }

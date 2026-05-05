@@ -1,32 +1,282 @@
 {
   "categories": [
     {
-      "id": "holz",
-      "name": "Holz",
+      "id": "Strukturen",
+      "name": "Strukturen",
       "items": [
-        { "id": "wood.jpg", "name": "wood.jpg", "path": "wood.jpg" }
-      ]
-    },
-    {
-      "id": "metal",
-      "name": "Metall",
-      "items": [
-        { "id": "mesh.jpg", "name": "mesh.jpg", "path": "mesh.jpg" }
-      ]
-    },
-    {
-      "id": "keramik",
-      "name": "Keramik",
-      "items": [
-        { "id": "ceramic.jpg", "name": "ceramic.jpg", "path": "ceramic.jpg" }
-      ]
-    },
-    {
-      "id": "akustik",
-      "name": "Akustik",
-      "items": [
-        { "id": "acoustic.jpg", "name": "acoustic.jpg", "path": "acoustic.jpg" }
+        {
+          "id": "tex_Strukturen__02aeec35-fac4-4c8f-80cf-860cd475437e.png",
+          "name": "",
+          "path": "Strukturen/02aeec35-fac4-4c8f-80cf-860cd475437e.png"
+        },
+        {
+          "id": "tex_Strukturen__04c9279d-ed73-4faa-83fa-0ce9a654bdeb.png",
+          "name": "",
+          "path": "Strukturen/04c9279d-ed73-4faa-83fa-0ce9a654bdeb.png"
+        },
+        {
+          "id": "tex_Strukturen__07d50173-224b-401b-8472-f825916ee3f2.png",
+          "name": "",
+          "path": "Strukturen/07d50173-224b-401b-8472-f825916ee3f2.png"
+        },
+        {
+          "id": "tex_Strukturen__0d22c660-3e91-4ff9-b2f0-7305ab2cbe31.png",
+          "name": "",
+          "path": "Strukturen/0d22c660-3e91-4ff9-b2f0-7305ab2cbe31.png"
+        },
+        {
+          "id": "tex_Strukturen__0de757ee-5f00-4a5e-a069-47736dff16d9.png",
+          "name": "",
+          "path": "Strukturen/0de757ee-5f00-4a5e-a069-47736dff16d9.png"
+        },
+        {
+          "id": "tex_Strukturen__162bcd3d-2eee-4615-a779-4507c3cbfc2f.png",
+          "name": "",
+          "path": "Strukturen/162bcd3d-2eee-4615-a779-4507c3cbfc2f.png"
+        },
+        {
+          "id": "tex_Strukturen__1695ea57-e418-49a7-ab83-aaf3c48344da.png",
+          "name": "",
+          "path": "Strukturen/1695ea57-e418-49a7-ab83-aaf3c48344da.png"
+        },
+        {
+          "id": "tex_Strukturen__1df3810f-b8a7-470c-a734-d981ac2c5a88.png",
+          "name": "",
+          "path": "Strukturen/1df3810f-b8a7-470c-a734-d981ac2c5a88.png"
+        },
+        {
+          "id": "tex_Strukturen__25899f8b-0290-4523-bfb6-249ea1efb7f3.png",
+          "name": "",
+          "path": "Strukturen/25899f8b-0290-4523-bfb6-249ea1efb7f3.png"
+        },
+        {
+          "id": "tex_Strukturen__2b4bc284-e437-45b3-80f0-dfbc1150e87f.png",
+          "name": "",
+          "path": "Strukturen/2b4bc284-e437-45b3-80f0-dfbc1150e87f.png"
+        },
+        {
+          "id": "tex_Strukturen__37e967df-d02b-4c6e-a585-7685c76a448d.png",
+          "name": "",
+          "path": "Strukturen/37e967df-d02b-4c6e-a585-7685c76a448d.png"
+        },
+        {
+          "id": "tex_Strukturen__3a62c8d7-dd87-4929-8592-9f7f4b23c689.png",
+          "name": "",
+          "path": "Strukturen/3a62c8d7-dd87-4929-8592-9f7f4b23c689.png"
+        },
+        {
+          "id": "tex_Strukturen__44cd6048-fba7-44b5-b7ae-24bedaac8816.png",
+          "name": "",
+          "path": "Strukturen/44cd6048-fba7-44b5-b7ae-24bedaac8816.png"
+        },
+        {
+          "id": "tex_Strukturen__4798a955-e7c3-426c-822f-bd5300d1519f.png",
+          "name": "",
+          "path": "Strukturen/4798a955-e7c3-426c-822f-bd5300d1519f.png"
+        },
+        {
+          "id": "tex_Strukturen__4bd8fbf8-6410-408b-8267-a17f496b586c.png",
+          "name": "",
+          "path": "Strukturen/4bd8fbf8-6410-408b-8267-a17f496b586c.png"
+        },
+        {
+          "id": "tex_Strukturen__5dfe4040-3c4e-4b4d-9968-640e84b0751e.png",
+          "name": "",
+          "path": "Strukturen/5dfe4040-3c4e-4b4d-9968-640e84b0751e.png"
+        },
+        {
+          "id": "tex_Strukturen__5e378bb6-0018-48fe-b924-bd2a76c553dd.png",
+          "name": "",
+          "path": "Strukturen/5e378bb6-0018-48fe-b924-bd2a76c553dd.png"
+        },
+        {
+          "id": "tex_Strukturen__65191145-662b-4c26-a475-5082d1f48b01.png",
+          "name": "",
+          "path": "Strukturen/65191145-662b-4c26-a475-5082d1f48b01.png"
+        },
+        {
+          "id": "tex_Strukturen__695b714a-28ec-42b6-a5f5-a239a2bc056d.png",
+          "name": "",
+          "path": "Strukturen/695b714a-28ec-42b6-a5f5-a239a2bc056d.png"
+        },
+        {
+          "id": "tex_Strukturen__6dad4b32-df13-4e2b-979a-710f8f9bbff7.png",
+          "name": "",
+          "path": "Strukturen/6dad4b32-df13-4e2b-979a-710f8f9bbff7.png"
+        },
+        {
+          "id": "tex_Strukturen__6f04d40e-46a2-40a6-bc7b-d34da62d4f9b.png",
+          "name": "",
+          "path": "Strukturen/6f04d40e-46a2-40a6-bc7b-d34da62d4f9b.png"
+        },
+        {
+          "id": "tex_Strukturen__70bd3bb2-2117-40f5-a514-c2e3736dfcbf.png",
+          "name": "",
+          "path": "Strukturen/70bd3bb2-2117-40f5-a514-c2e3736dfcbf.png"
+        },
+        {
+          "id": "tex_Strukturen__7a8677a6-5eaa-4c1e-83fd-d4de1eb9acc9.png",
+          "name": "",
+          "path": "Strukturen/7a8677a6-5eaa-4c1e-83fd-d4de1eb9acc9.png"
+        },
+        {
+          "id": "tex_Strukturen__7c1e3b01-6a8b-45ce-a0fe-c1edc7cc13fd.png",
+          "name": "",
+          "path": "Strukturen/7c1e3b01-6a8b-45ce-a0fe-c1edc7cc13fd.png"
+        },
+        {
+          "id": "tex_Strukturen__81016f35-4092-4484-a466-f5ad9b63cbb3.png",
+          "name": "",
+          "path": "Strukturen/81016f35-4092-4484-a466-f5ad9b63cbb3.png"
+        },
+        {
+          "id": "tex_Strukturen__8272ab9b-72e5-4514-ad69-34c129e96965.png",
+          "name": "",
+          "path": "Strukturen/8272ab9b-72e5-4514-ad69-34c129e96965.png"
+        },
+        {
+          "id": "tex_Strukturen__8935d7b3-0d90-4409-8668-06ed84d79147.png",
+          "name": "",
+          "path": "Strukturen/8935d7b3-0d90-4409-8668-06ed84d79147.png"
+        },
+        {
+          "id": "tex_Strukturen__8a593d54-5744-4ef5-a93d-9ebfd9262158.png",
+          "name": "",
+          "path": "Strukturen/8a593d54-5744-4ef5-a93d-9ebfd9262158.png"
+        },
+        {
+          "id": "tex_Strukturen__972b20bd-2ec1-4a7a-8b77-861e9c425f09.png",
+          "name": "",
+          "path": "Strukturen/972b20bd-2ec1-4a7a-8b77-861e9c425f09.png"
+        },
+        {
+          "id": "tex_Strukturen__97e09d22-2887-497b-a804-9d8f3bd83bd5.png",
+          "name": "",
+          "path": "Strukturen/97e09d22-2887-497b-a804-9d8f3bd83bd5.png"
+        },
+        {
+          "id": "tex_Strukturen__9d75753e-526f-4b5d-9d17-f52adcd39aa6.png",
+          "name": "",
+          "path": "Strukturen/9d75753e-526f-4b5d-9d17-f52adcd39aa6.png"
+        },
+        {
+          "id": "tex_Strukturen__9da9aac0-c0a0-421f-8779-9154c4b9f593.png",
+          "name": "",
+          "path": "Strukturen/9da9aac0-c0a0-421f-8779-9154c4b9f593.png"
+        },
+        {
+          "id": "tex_Strukturen__a2d243f9-549b-48a5-af22-45a15f1c56e8.png",
+          "name": "",
+          "path": "Strukturen/a2d243f9-549b-48a5-af22-45a15f1c56e8.png"
+        },
+        {
+          "id": "tex_Strukturen__a6588b79-8755-4780-b35f-e2f348efefc5.png",
+          "name": "",
+          "path": "Strukturen/a6588b79-8755-4780-b35f-e2f348efefc5.png"
+        },
+        {
+          "id": "tex_Strukturen__ab491e48-d369-46cb-84f0-496e28c9cc6a.png",
+          "name": "",
+          "path": "Strukturen/ab491e48-d369-46cb-84f0-496e28c9cc6a.png"
+        },
+        {
+          "id": "tex_Strukturen__adbc7198-5eb0-441f-919a-06117d40f6ca.png",
+          "name": "",
+          "path": "Strukturen/adbc7198-5eb0-441f-919a-06117d40f6ca.png"
+        },
+        {
+          "id": "tex_Strukturen__b2b46147-8bf9-422f-89f3-f946368a0125.png",
+          "name": "",
+          "path": "Strukturen/b2b46147-8bf9-422f-89f3-f946368a0125.png"
+        },
+        {
+          "id": "tex_Strukturen__b4f94991-b9b4-4e0a-9430-40c48ecd5853.png",
+          "name": "",
+          "path": "Strukturen/b4f94991-b9b4-4e0a-9430-40c48ecd5853.png"
+        },
+        {
+          "id": "tex_Strukturen__b6fb41e3-81a4-4380-ac85-bc20f1cf1b38.png",
+          "name": "",
+          "path": "Strukturen/b6fb41e3-81a4-4380-ac85-bc20f1cf1b38.png"
+        },
+        {
+          "id": "tex_Strukturen__c51e6c6c-639a-477b-8921-f4499d33ccc4.png",
+          "name": "",
+          "path": "Strukturen/c51e6c6c-639a-477b-8921-f4499d33ccc4.png"
+        },
+        {
+          "id": "tex_Strukturen__c6481835-400f-421d-9709-5011c5793444.png",
+          "name": "",
+          "path": "Strukturen/c6481835-400f-421d-9709-5011c5793444.png"
+        },
+        {
+          "id": "tex_Strukturen__c88f462b-d861-4ed3-afa1-33b1356dcec2.png",
+          "name": "",
+          "path": "Strukturen/c88f462b-d861-4ed3-afa1-33b1356dcec2.png"
+        },
+        {
+          "id": "tex_Strukturen__ca4811c6-ffd3-4d28-8b45-884df241b9e1.png",
+          "name": "",
+          "path": "Strukturen/ca4811c6-ffd3-4d28-8b45-884df241b9e1.png"
+        },
+        {
+          "id": "tex_Strukturen__cc9a6223-e58d-49e2-b64f-e9c9192ccf3d.png",
+          "name": "",
+          "path": "Strukturen/cc9a6223-e58d-49e2-b64f-e9c9192ccf3d.png"
+        },
+        {
+          "id": "tex_Strukturen__cd14f8fd-9de6-4868-9b1f-1e0a2db804f6.png",
+          "name": "",
+          "path": "Strukturen/cd14f8fd-9de6-4868-9b1f-1e0a2db804f6.png"
+        },
+        {
+          "id": "tex_Strukturen__d5aa594c-aba3-420a-b058-440d7bac0599.png",
+          "name": "",
+          "path": "Strukturen/d5aa594c-aba3-420a-b058-440d7bac0599.png"
+        },
+        {
+          "id": "tex_Strukturen__d6d80f59-29b1-4883-b13c-c0eabcc90ac2__1_.png",
+          "name": "",
+          "path": "Strukturen/d6d80f59-29b1-4883-b13c-c0eabcc90ac2 (1).png"
+        },
+        {
+          "id": "tex_Strukturen__d6d80f59-29b1-4883-b13c-c0eabcc90ac2.png",
+          "name": "",
+          "path": "Strukturen/d6d80f59-29b1-4883-b13c-c0eabcc90ac2.png"
+        },
+        {
+          "id": "tex_Strukturen__d94281d0-cdb2-4373-a93c-711708c625c0.png",
+          "name": "",
+          "path": "Strukturen/d94281d0-cdb2-4373-a93c-711708c625c0.png"
+        },
+        {
+          "id": "tex_Strukturen__e5a902df-e8dd-45eb-8ded-63ce78e116f9.png",
+          "name": "",
+          "path": "Strukturen/e5a902df-e8dd-45eb-8ded-63ce78e116f9.png"
+        },
+        {
+          "id": "tex_Strukturen__ec3f9ec3-58d2-4891-9171-a8eb1805cadf.png",
+          "name": "",
+          "path": "Strukturen/ec3f9ec3-58d2-4891-9171-a8eb1805cadf.png"
+        },
+        {
+          "id": "tex_Strukturen__ee4975d4-1b37-4511-9463-d6acbd372c1e.png",
+          "name": "",
+          "path": "Strukturen/ee4975d4-1b37-4511-9463-d6acbd372c1e.png"
+        },
+        {
+          "id": "tex_Strukturen__f1025986-0805-441c-835f-820fd1fc3a45.png",
+          "name": "",
+          "path": "Strukturen/f1025986-0805-441c-835f-820fd1fc3a45.png"
+        },
+        {
+          "id": "tex_Strukturen__f9e77900-5e93-4f7d-bb68-ce35d8198e14.png",
+          "name": "",
+          "path": "Strukturen/f9e77900-5e93-4f7d-bb68-ce35d8198e14.png"
+        }
       ]
     }
-  ]
+  ],
+  "_generated": true,
+  "_note": "Auto-generiert von scripts/generate-texture-manifest.js — nicht von Hand pflegen wenn ihr prebuild nutzt."
 }
